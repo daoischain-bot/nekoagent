@@ -3,6 +3,21 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.2.1] - 2026-12-19
+
+### Diperbaiki
+
+- Kotak error tidak lagi berikon dobel dan bingkainya rata di layar
+  sempit.
+- Sisa ketikan saat menunggu tidak menimpa pemberitahuan: echo stdin
+  mati selama turn chat dan fetch/tes model, antrean input dibuang,
+  baris dibersihkan sebelum hasil dicetak. `/model` di chat memakai
+  pemilih pencarian yang sama dengan setup.
+- Streaming menyusun token jadi kalimat utuh: kata lengkap tampil
+  progresif dengan wrap, tidak memecah per chunk.
+- Nama model ditampilkan tanpa prefix profil (`lokal/…`) di daftar
+  model, status, dan pemberitahuan; id asli tetap dipakai ke provider.
+
 ## [1.2.0] - 2026-12-18
 
 ### Diperbaiki

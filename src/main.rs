@@ -785,7 +785,7 @@ fn cmd_status(app: &App) -> i32 {
     let model = app
         .cfg
         .provider_for_role("brain")
-        .map(|p| format!("{}/{}", p.name, p.model))
+        .map(|p| ui::display_model(&p.name, &p.model))
         .unwrap_or_else(|| "belum diatur".into());
     if narrow() {
         println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
@@ -927,7 +927,12 @@ fn cmd_config(app: &App, args: &[String]) -> i32 {
 }
 
 fn print_provider_test(p: &config::ProviderCfg, v: &Value) {
-    println!("{} {} · {}", ui::green("◆"), ui::green(&p.name), p.model);
+    println!(
+        "{} {} · {}",
+        ui::green("◆"),
+        ui::green(&p.name),
+        ui::display_model(&p.name, &p.model)
+    );
     let cap_label = |k: &str| -> String {
         match k {
             "tool_calling" => "tool calling".into(),
@@ -1007,7 +1012,7 @@ fn cmd_provider(app: &mut App, args: &[String]) -> i32 {
             for p in &app.cfg.providers {
                 list_row(
                     &ui::green("●"),
-                    &format!("{} · {}", p.name, p.model),
+                    &format!("{} · {}", p.name, ui::display_model(&p.name, &p.model)),
                     &format!(
                         "{} · {} · peran {}",
                         p.protocol,
@@ -1116,7 +1121,14 @@ fn set_model_tested(app: &mut App, model: &str) -> i32 {
     let mut test_cfg = p.clone();
     test_cfg.model = model.to_string();
     let key = app.secrets.get(&p.api_key_env);
-    let report = provider::probe(&test_cfg, key.as_deref(), &[], &app.db, false);
+    let report = {
+        let _quiet = ui::NoEchoGuard::enter();
+        let spinner = ui::Spinner::start("mengetes model");
+        let r = provider::probe(&test_cfg, key.as_deref(), &[], &app.db, false);
+        drop(spinner);
+        r
+    };
+    ui::clear_line();
     let tc = report["capabilities"]["tool_calling"]["status"]
         .as_str()
         .unwrap_or("unknown");
@@ -1130,7 +1142,10 @@ fn set_model_tested(app: &mut App, model: &str) -> i32 {
         eprintln!("{}", e);
         return 3;
     }
-    println!("Model aktif: {}", ui::cyan(model));
+    println!(
+        "Model aktif: {}",
+        ui::cyan(&ui::display_model(&p.name, model))
+    );
     0
 }
 
@@ -1143,45 +1158,41 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
         return 2;
     };
     if !std::io::stdin().is_terminal() {
-        println!("{}/{} ({})", p.name, p.model, p.protocol);
+        println!("{} ({})", ui::display_model(&p.name, &p.model), p.protocol);
         return 0;
     }
     let key = app.secrets.get(&p.api_key_env);
     println!("Mengambil daftar model...");
-    match provider::list_models(&p, key.as_deref(), &[]) {
-        Ok(models) if !models.is_empty() => {
-            for (i, m) in models.iter().enumerate() {
+    let fetched = {
+        let _quiet = ui::NoEchoGuard::enter();
+        provider::list_models(&p, key.as_deref(), &[])
+    };
+    ui::clear_line();
+    match fetched {
+        Ok(models) if !models.is_empty() => match ui::pick_model(&models, &p.model, &p.name) {
+            Some(model) if model != p.model => set_model_tested(app, &model),
+            _ => {
+                ui::clear_line();
                 println!(
-                    "  {}. {}{}",
-                    i + 1,
-                    m,
-                    if *m == p.model { " (aktif)" } else { "" }
+                    "Model aktif: {}",
+                    ui::cyan(&ui::display_model(&p.name, &p.model))
                 );
+                0
             }
-            print!("Pilih nomor: ");
-            let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            if std::io::stdin().read_line(&mut line).is_err() {
-                return 3;
-            }
-            let v = line.trim();
-            if v.is_empty() {
-                println!("Model aktif: {}", ui::cyan(&p.model));
-                return 0;
-            }
-            let model = match v.parse::<usize>() {
-                Ok(n) if n >= 1 && n <= models.len() => models[n - 1].clone(),
-                _ => v.to_string(),
-            };
-            set_model_tested(app, &model)
-        }
+        },
         Ok(_) => {
-            println!("Daftar model kosong. Model aktif: {}", ui::cyan(&p.model));
+            println!(
+                "Daftar model kosong. Model aktif: {}",
+                ui::cyan(&ui::display_model(&p.name, &p.model))
+            );
             0
         }
         Err(e) => {
             eprintln!("Gagal mengambil daftar model: {}", e.message);
-            println!("Model aktif: {}", ui::cyan(&p.model));
+            println!(
+                "Model aktif: {}",
+                ui::cyan(&ui::display_model(&p.name, &p.model))
+            );
             3
         }
     }
@@ -2403,6 +2414,7 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
         .emit();
         return 0;
     }
+    let _echo = ui::EchoGuard::enter();
     println!("\n{}", ui::approval_box(summary, risk));
     print!("{} ", ui::amber("Pilih [1/2/3]:"));
     let _ = std::io::stdout().flush();
@@ -2621,6 +2633,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
     let out = {
         // Log warn/error tidak bocor ke terminal/JSON selama tugas jalan.
         let _guard = StderrGuard::new();
+        let _quiet = ui::NoEchoGuard::enter();
         agent::run_task(agent::RunTask {
             cfg: &app.cfg,
             secrets: &app.secrets,
@@ -2647,6 +2660,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
     } else if out.status == "paused" {
         println!("\n{}", ui::amber(&out.text));
     } else if out.status != "completed" {
+        ui::clear_line();
         eprintln!(
             "\n{}",
             ui::error_box(
@@ -2806,7 +2820,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
     let model = app
         .cfg
         .provider_for_role("brain")
-        .map(|p| format!("{}/{}", p.name, p.model))
+        .map(|p| ui::display_model(&p.name, &p.model))
         .unwrap_or_else(|| "belum diatur — /settings".into());
     let mut session = store::create_session(&app.db, None, "utama", "main");
     if narrow() {
@@ -2918,8 +2932,10 @@ fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
     agent::INTERRUPT.store(false, Ordering::SeqCst);
     let (mut cb, turn) = make_callbacks(&app.paths, false, false);
     let out = {
-        // Log tidak bocor ke chat selama turn berjalan.
+        // Log tidak bocor ke chat selama turn berjalan; ketikan saat
+        // menunggu tidak mengotori output dan tidak bocor ke prompt.
         let _guard = StderrGuard::new();
+        let _quiet = ui::NoEchoGuard::enter();
         agent::run_task(agent::RunTask {
             cfg: &app.cfg,
             secrets: &app.secrets,
@@ -2940,6 +2956,7 @@ fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
     if out.status == "paused" {
         println!("\n{}", ui::amber(&out.text));
     } else if out.status != "completed" {
+        ui::clear_line();
         println!(
             "\n{}",
             ui::error_box(

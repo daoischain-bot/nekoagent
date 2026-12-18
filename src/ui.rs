@@ -118,6 +118,10 @@ pub fn char_width(c: char) -> usize {
     if (0x300..=0x36f).contains(&u) || u == 0x200d || u == 0xfe0f {
         return 0;
     }
+    if u == 0x26a0 || u == 0x26a1 || u == 0x2b50 {
+        // ⚠ ⚡ ⭐ dirender terminal (Termux) selebar 2 sel emoji.
+        return 2;
+    }
     if (0x1100..=0x115f).contains(&u)
         || (0x2e80..=0xa4cf).contains(&u)
         || (0xac00..=0xd7a3).contains(&u)
@@ -238,10 +242,9 @@ pub fn header_tokens(
         "battery_saver" => "Hemat",
         _ => "Campuran",
     };
-    let short = model.rsplit('/').next().unwrap_or(model);
     let w = term_width();
     let mut parts = vec![
-        ellipsize(short, w.saturating_sub(24).max(8)),
+        ellipsize(model, w.saturating_sub(24).max(8)),
         mode_id.to_string(),
     ];
     if let Some(b) = battery {
@@ -319,40 +322,90 @@ pub fn notify_skip(msg: &str, action: Option<&str>) -> String {
     notify("○", msg, action, gray)
 }
 fn notify(icon: &str, msg: &str, action: Option<&str>, color: fn(&str) -> String) -> String {
-    let mut out = color(&format!(
-        "{} {}",
-        icon,
-        ellipsize(msg, term_width().saturating_sub(2).max(10))
-    ));
+    let msg = strip_leading_icons(msg);
+    // Wrap, jangan potong elipsis: info penting tidak boleh hilang.
+    let wrapped = wrap(msg, term_width(), "  ");
+    let mut lines = wrapped.lines();
+    let first = lines.next().unwrap_or("").trim_start();
+    let mut out = color(&format!("{} {}", icon, first));
+    for line in lines {
+        out.push_str(&format!("\n{}", color(line)));
+    }
     if let Some(a) = action {
         out.push_str(&format!("\n{}", cyan(&format!("→ {}", a))));
     }
     out
 }
+/// Nama model untuk ditampilkan: prefix profil (`lokal/…`) dibuang,
+/// id asli tetap dipakai ke provider. Vendor (`~recursive/…`) dipertahankan.
+pub fn display_model(profile: &str, model: &str) -> String {
+    if !profile.is_empty() {
+        if let Some(rest) = model
+            .strip_prefix(profile)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    model.to_string()
+}
+
+/// Buang ikon status di awal pesan (✗ ⚠ ✓ ○ ● ›) supaya pemberitahuan
+/// tidak berikon dobel bila pesan provider sudah membawa ikon sendiri.
+fn strip_leading_icons(s: &str) -> &str {
+    let mut rest = s.trim_start();
+    loop {
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some(c) if "✗⚠✓○●›◆→".contains(c) => {
+                rest = chars.as_str().trim_start();
+            }
+            _ => return rest,
+        }
+    }
+}
+
 fn boxed(title: &str, body: &[String], color: fn(&str) -> String) -> String {
+    // Geometri satu lebar w untuk semua baris: ╭─ judul ─╮ / │ isi │ / ╰─╯.
     let w = term_width().clamp(20, 72);
     let inner = w.saturating_sub(4);
+    let pad = |s: &str| -> String {
+        let gap = inner.saturating_sub(visible_len(s));
+        format!("{}{}", s, " ".repeat(gap))
+    };
     let mut out = String::new();
-    for (i, tl) in wrap(title, inner, "").lines().enumerate() {
+    let mut title_lines: Vec<String> = wrap(title, inner, "")
+        .lines()
+        .map(|l| l.to_string())
+        .collect();
+    if title_lines.is_empty() {
+        title_lines.push(String::new());
+    }
+    for (i, tl) in title_lines.iter().enumerate() {
         if i == 0 {
+            // "╭─ " + judul + " " + garis + "╮" == w persis.
+            let dashes = w.saturating_sub(5 + visible_len(tl));
             out.push_str(&format!(
                 "{}\n",
-                color(&format!(
-                    "╭─ {} {}",
-                    tl,
-                    "─".repeat(inner.saturating_sub(visible_len(tl) + 1))
-                ))
+                color(&format!("╭─ {} {}╮", tl, "─".repeat(dashes)))
             ));
         } else {
-            out.push_str(&format!("{} {}\n", color("│"), color(tl)));
+            out.push_str(&format!(
+                "{} {} {}\n",
+                color("│"),
+                color(&pad(tl)),
+                color("│")
+            ));
         }
     }
     for line in body {
         for wl in wrap(line, inner, "").lines() {
-            out.push_str(&format!("{} {}\n", color("│"), wl));
+            out.push_str(&format!("{} {} {}\n", color("│"), pad(wl), color("│")));
         }
     }
-    out.push_str(&color(&format!("╰{}", "─".repeat(w - 1))));
+    out.push_str(&color(&format!("╰{}╯", "─".repeat(w - 2))));
     out
 }
 pub fn approval_box(action: &str, risk: &str) -> String {
@@ -368,7 +421,7 @@ pub fn approval_box(action: &str, risk: &str) -> String {
 }
 pub fn error_box(_code: &str, _trace: &str, _retry: Option<(u32, u32)>, message: &str) -> String {
     let clean = crate::log::redact(message);
-    let first = clean.lines().next().unwrap_or("Terjadi error.");
+    let first = strip_leading_icons(clean.lines().next().unwrap_or("Terjadi error."));
     let hint = if first.to_lowercase().contains("rate limit") {
         "Tunggu sebentar, atau /model"
     } else {
@@ -461,10 +514,18 @@ pub fn render_diff(diff: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+/// Renderer streaming: token disusun jadi kalimat utuh dan kata yang
+/// sudah lengkap tampil progresif dengan wrap, tidak menunggu newline
+/// dan tidak memecah per chunk. Baris terstruktur (judul/list/kode/tabel)
+/// tetap menunggu baris lengkap agar markdown-nya benar.
 pub struct MarkdownStream {
     buf: String,
     in_code: bool,
     pub printed_any: bool,
+    width: usize,
+    col: usize,
+    line_started: bool,
+    batch: bool,
 }
 impl Default for MarkdownStream {
     fn default() -> Self {
@@ -473,30 +534,141 @@ impl Default for MarkdownStream {
 }
 impl MarkdownStream {
     pub fn new() -> Self {
+        Self::with_width(term_width())
+    }
+    pub fn with_width(width: usize) -> Self {
         MarkdownStream {
             buf: String::new(),
             in_code: false,
             printed_any: false,
+            width: width.max(10),
+            col: 0,
+            line_started: false,
+            batch: false,
         }
+    }
+    fn batch() -> Self {
+        let mut md = Self::new();
+        md.batch = true;
+        md
     }
     pub fn push(&mut self, delta: &str) -> String {
         self.buf.push_str(delta);
         let mut out = String::new();
         while let Some(i) = self.buf.find('\n') {
             let line: String = self.buf.drain(..=i).collect();
-            out.push_str(&self.render_line(line.trim_end_matches('\n')));
-            out.push('\n');
+            out.push_str(&self.finish_line(line.trim_end_matches('\n')));
+        }
+        if !self.batch {
+            out.push_str(&self.emit_partial_words());
+        }
+        if !out.is_empty() {
             self.printed_any = true;
         }
         out
     }
     pub fn finish(&mut self) -> String {
-        if self.buf.is_empty() {
+        if self.buf.is_empty() && !self.line_started {
             return String::new();
         }
         let line = std::mem::take(&mut self.buf);
         self.printed_any = true;
-        format!("{}\n", self.render_line(&line))
+        self.finish_line(&line)
+    }
+    fn finish_line(&mut self, line: &str) -> String {
+        if self.line_started {
+            // Sisa baris yang sebagian sudah tampil progresif.
+            let mut out = self.emit_words(line);
+            out.push('\n');
+            self.col = 0;
+            self.line_started = false;
+            return out;
+        }
+        format!("{}\n", self.render_line(line))
+    }
+    fn structured_start(&self) -> bool {
+        if self.in_code {
+            return true;
+        }
+        let t = self.buf.trim_start();
+        if t.is_empty() {
+            return true;
+        }
+        let first = t.chars().next().unwrap();
+        if "#-*|>`".contains(first) {
+            return true;
+        }
+        // Daftar bernomor "1. …" menunggu baris lengkap.
+        let digits: usize = t.chars().take_while(|c| c.is_ascii_digit()).count();
+        digits > 0 && t[digits..].starts_with(". ")
+    }
+    fn emit_partial_words(&mut self) -> String {
+        if self.structured_start() {
+            return String::new();
+        }
+        let Some(last_space) = self.buf.rfind(' ') else {
+            return String::new();
+        };
+        if last_space == 0 {
+            return String::new();
+        }
+        let segment: String = self.buf.drain(..last_space).collect();
+        // Buang spasi pemisah; kata berikutnya masih di buf.
+        self.buf.drain(..1);
+        self.line_started = true;
+        self.emit_words(&segment)
+    }
+    /// Cetak kata-kata dengan wrap sesuai kolom berjalan.
+    fn emit_words(&mut self, text: &str) -> String {
+        let clean: String = text
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        let plain = clean.replace("**", "").replace('`', "");
+        let mut out = String::new();
+        for word in plain.split_whitespace() {
+            let mut rest = word;
+            loop {
+                let sep = if self.col > 0 { 1 } else { 0 };
+                let avail = self.width.saturating_sub(self.col + sep);
+                if visible_len(rest) <= avail {
+                    if sep == 1 {
+                        out.push(' ');
+                        self.col += 1;
+                    }
+                    out.push_str(rest);
+                    self.col += visible_len(rest);
+                    break;
+                }
+                if avail >= 4 {
+                    // Kata panjang dipecah di batas lebar.
+                    if sep == 1 {
+                        out.push(' ');
+                        self.col += 1;
+                    }
+                    let mut taken = String::new();
+                    let mut wsum = 0;
+                    for c in rest.chars() {
+                        if wsum + char_width(c) > avail {
+                            break;
+                        }
+                        wsum += char_width(c);
+                        taken.push(c);
+                    }
+                    out.push_str(&taken);
+                    out.push('\n');
+                    self.col = 0;
+                    rest = &rest[taken.len()..];
+                    if rest.is_empty() {
+                        break;
+                    }
+                } else {
+                    out.push('\n');
+                    self.col = 0;
+                }
+            }
+        }
+        out
     }
     fn render_line(&mut self, line: &str) -> String {
         let clean: String = line
@@ -535,11 +707,11 @@ impl MarkdownStream {
         if t.starts_with('+') || t.starts_with('-') && t.len() > 1 && t.as_bytes()[1] == b' ' {
             return render_diff(line);
         }
-        wrap(&inline_md(line), term_width(), "")
+        wrap(&inline_md(line), self.width, "")
     }
 }
 pub fn render_markdown(text: &str) -> String {
-    let mut md = MarkdownStream::new();
+    let mut md = MarkdownStream::batch();
     let mut out = md.push(text);
     out.push_str(&md.finish());
     out.trim_end_matches('\n').to_string()
@@ -904,6 +1076,102 @@ struct Termios {
 extern "C" {
     fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, act: i32, t: *const Termios) -> i32;
+    fn tcflush(fd: i32, action: i32) -> i32;
+}
+
+/// Bersihkan baris terminal berjalan sebelum mencetak pemberitahuan,
+/// supaya sisa teks tidak menimpa baris baru ("halModel aktif: …").
+pub fn clear_line() {
+    if std::io::stdout().is_terminal() {
+        print!("\r\x1b[K");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Matikan echo stdin selama operasi blocking (turn chat, fetch/probe
+/// model): ketikan user saat menunggu tidak mengotori output, dan antrean
+/// input dibuang saat selesai agar tidak bocor ke prompt berikutnya.
+/// ISIG tetap nyala, Ctrl-C tetap menginterupsi.
+pub struct NoEchoGuard {
+    orig: Option<Termios>,
+}
+impl NoEchoGuard {
+    pub fn enter() -> NoEchoGuard {
+        if !std::io::stdin().is_terminal() {
+            return NoEchoGuard { orig: None };
+        }
+        let mut orig = Termios {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0; 32],
+            c_ispeed: 0,
+            c_ospeed: 0,
+        };
+        if unsafe { tcgetattr(0, &mut orig) } != 0 {
+            return NoEchoGuard { orig: None };
+        }
+        let mut quiet = orig;
+        quiet.c_lflag &= !0x0008; // ECHO mati, ICANON + ISIG tetap
+        unsafe { tcsetattr(0, 0, &quiet) };
+        NoEchoGuard { orig: Some(orig) }
+    }
+}
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = self.orig {
+            // Buang ketikan yang mengantre selama operasi blocking.
+            unsafe {
+                tcflush(0, 0); // TCIFLUSH
+                tcsetattr(0, 0, &orig);
+            }
+        }
+    }
+}
+
+/// Nyalakan echo sementara di dalam NoEchoGuard (prompt approval),
+/// kembalikan keadaan sebelumnya dan buang antrean sesudahnya.
+pub struct EchoGuard {
+    orig: Option<Termios>,
+}
+impl EchoGuard {
+    pub fn enter() -> EchoGuard {
+        if !std::io::stdin().is_terminal() {
+            return EchoGuard { orig: None };
+        }
+        let mut orig = Termios {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0; 32],
+            c_ispeed: 0,
+            c_ospeed: 0,
+        };
+        if unsafe { tcgetattr(0, &mut orig) } != 0 {
+            return EchoGuard { orig: None };
+        }
+        let mut loud = orig;
+        loud.c_lflag |= 0x0008 | 0x0002; // ECHO + ICANON
+        unsafe {
+            tcflush(0, 0);
+            tcsetattr(0, 0, &loud);
+        }
+        EchoGuard { orig: Some(orig) }
+    }
+}
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = self.orig {
+            unsafe {
+                tcflush(0, 0);
+                tcsetattr(0, 0, &orig);
+            }
+        }
+    }
 }
 pub struct RawGuard {
     orig: Termios,
@@ -1055,7 +1323,7 @@ fn read_key(lock: &mut impl Read) -> Option<Key> {
 
 /// Pilih model: ketik untuk cari, panah pilih, Enter pakai, Esc batal.
 /// Non-TTY: terima nomor/nama/filter dari satu baris.
-pub fn pick_model(models: &[String], current: &str) -> Option<String> {
+pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<String> {
     if models.is_empty() {
         return None;
     }
@@ -1064,7 +1332,7 @@ pub fn pick_model(models: &[String], current: &str) -> Option<String> {
             println!(
                 "  {}. {}{}",
                 i + 1,
-                m,
+                display_model(profile, m),
                 if m == current { " (aktif)" } else { "" }
             );
         }
@@ -1132,7 +1400,10 @@ pub fn pick_model(models: &[String], current: &str) -> Option<String> {
             let line = format!(
                 "{} {}  tool ✓{}",
                 mark,
-                ellipsize(m, term_width().saturating_sub(16).max(10)),
+                ellipsize(
+                    &display_model(profile, m),
+                    term_width().saturating_sub(16).max(10)
+                ),
                 aktif
             );
             out.push_str(&format!(
@@ -1213,6 +1484,95 @@ mod tests {
         assert_eq!(complete_slash("/mo").as_deref(), Some("/model"));
         assert_eq!(complete_slash("/s"), None);
         assert_eq!(complete_slash("halo"), None);
+    }
+    #[test]
+    fn error_box_ikon_tunggal_dan_bingkai_rata() {
+        // Reproduksi screenshot v1.2.0: pesan provider sudah berikon ⚠,
+        // kotak menambah ✗ jadi dobel dan bingkai meleset.
+        let out = error_box(
+            "PROVIDER_HTTP_404",
+            "trace-x",
+            None,
+            "⚠ HTTP 404: Custom provider openrouter nonaktif",
+        );
+        let plain: String = {
+            let mut s = String::new();
+            let mut esc = false;
+            for c in out.chars() {
+                if esc {
+                    if c == 'm' {
+                        esc = false;
+                    }
+                    continue;
+                }
+                if c == '\x1b' {
+                    esc = true;
+                    continue;
+                }
+                s.push(c);
+            }
+            s
+        };
+        assert_eq!(plain.matches('✗').count(), 1, "ikon dobel: {}", plain);
+        assert!(!plain.contains('⚠'), "ikon sisa: {}", plain);
+        let box_lines: Vec<&str> = plain
+            .lines()
+            .filter(|l| l.starts_with('╭') || l.starts_with('│') || l.starts_with('╰'))
+            .collect();
+        assert!(box_lines.len() >= 2, "kotak tidak utuh: {}", plain);
+        let w = visible_len(box_lines[0]);
+        for l in &box_lines {
+            assert_eq!(visible_len(l), w, "bingkai meleset: {:?}", box_lines);
+        }
+    }
+    #[test]
+    fn streaming_token_menyusun_kalimat_utuh() {
+        // Reproduksi screenshot: potongan streaming tidak boleh jadi
+        // baris sendiri-sendiri; token menyusun kalimat dan tampil
+        // progresif sebelum baris selesai.
+        let mut md = MarkdownStream::with_width(72);
+        let mut out = String::new();
+        for chunk in ["Halo", " dunia", "!", " Apa", " kabar", "?"] {
+            out.push_str(&md.push(chunk));
+        }
+        assert!(
+            out.contains("Halo"),
+            "tidak progresif, semua ditahan: {:?}",
+            out
+        );
+        out.push_str(&md.finish());
+        assert_eq!(out, "Halo dunia! Apa kabar?\n");
+    }
+    #[test]
+    fn streaming_wrap_tidak_memecah_per_chunk() {
+        let mut md = MarkdownStream::with_width(20);
+        let mut out = String::new();
+        for chunk in [
+            "satu ", "dua ", "tiga ", "empat ", "lima ", "enam ", "tujuh",
+        ] {
+            out.push_str(&md.push(chunk));
+        }
+        out.push_str(&md.finish());
+        for line in out.lines() {
+            assert!(visible_len(line) <= 20, "baris kepanjangan: {:?}", out);
+        }
+        assert_eq!(
+            out.split_whitespace().collect::<Vec<_>>(),
+            vec!["satu", "dua", "tiga", "empat", "lima", "enam", "tujuh"]
+        );
+        assert!(out.lines().count() < 7, "per chunk jadi baris: {:?}", out);
+    }
+    #[test]
+    fn nama_model_tanpa_prefix_profil() {
+        assert_eq!(
+            display_model("lokal", "lokal/~recursive/flint-latest:free"),
+            "~recursive/flint-latest:free"
+        );
+        assert_eq!(
+            display_model("utama", "deepseek/deepseek-v3"),
+            "deepseek/deepseek-v3"
+        );
+        assert_eq!(display_model("lokal", "lokal"), "lokal");
     }
     #[test]
     fn approval_tiga_pilihan() {

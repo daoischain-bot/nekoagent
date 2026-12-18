@@ -137,10 +137,15 @@ fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths
     let api_key = secrets.get(&p.api_key_env);
     print!("Mengambil daftar model... ");
     let _ = std::io::stdout().flush();
-    match crate::provider::list_models(&p, api_key.as_deref(), &[]) {
+    let fetched = {
+        let _quiet = crate::ui::NoEchoGuard::enter();
+        crate::provider::list_models(&p, api_key.as_deref(), &[])
+    };
+    crate::ui::clear_line();
+    match fetched {
         Ok(models) if !models.is_empty() => {
             println!("{} model", models.len());
-            if let Some(m) = crate::ui::pick_model(&models, &p.model) {
+            if let Some(m) = crate::ui::pick_model(&models, &p.model, &p.name) {
                 p.model = m;
             }
         }
@@ -161,7 +166,11 @@ fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths
     }
     if !p.model.is_empty() {
         if let Ok(db) = crate::store::open(&paths.db()) {
-            let report = crate::provider::probe(&p, api_key.as_deref(), &[], &db, false);
+            let report = {
+                let _quiet = crate::ui::NoEchoGuard::enter();
+                crate::provider::probe(&p, api_key.as_deref(), &[], &db, false)
+            };
+            crate::ui::clear_line();
             let tc = report["capabilities"]["tool_calling"]["status"]
                 .as_str()
                 .unwrap_or("unknown");
@@ -291,7 +300,10 @@ pub fn activation_report(cfg: &Config, secrets: &Secrets) -> Value {
 
 fn print_summary(cfg: &Config, secrets: &Secrets, _paths: &Paths) {
     let report = activation_report(cfg, secrets);
-    let model = report["provider"]["model"].as_str().unwrap_or("");
+    let profile = report["provider"]["name"].as_str().unwrap_or("");
+    let model_owned =
+        crate::ui::display_model(profile, report["provider"]["model"].as_str().unwrap_or(""));
+    let model = model_owned.as_str();
     if !model.is_empty() {
         println!(
             "{}",
