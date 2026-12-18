@@ -1,0 +1,158 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      obscura:
+        description: "Jalankan juga job Obscura Android (berat, lama)"
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-x86_64:
+    name: build + test x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test --release
+      - name: Format + clippy
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+      - name: Smoke version
+        run: ./target/release/neko version
+
+  build-aarch64-android:
+    name: cross aarch64-linux-android API 24
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-android
+      - name: Pasang Android NDK r28
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28
+          add-to-path: false
+      - name: Build release (alignment 16KB)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo build --release --target aarch64-linux-android
+      - name: Cek alignment 16KB
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          BIN=target/aarch64-linux-android/release/neko
+          "$READELF" -l "$BIN" | tee /tmp/program-headers.txt
+          # Setiap LOAD segment harus Align >= 0x4000 (16384)
+          awk '/LOAD/ {print $NF}' /tmp/program-headers.txt | while read -r align; do
+            val=$((align))
+            if [ "$val" -lt 16384 ]; then
+              echo "Alignment LOAD $align < 16KB" >&2; exit 1
+            fi
+          done
+          echo "Alignment 16KB OK"
+      - name: Artifact + checksum + SBOM sederhana
+        run: |
+          mkdir -p dist
+          cp target/aarch64-linux-android/release/neko dist/neko-aarch64-linux-android
+          cd dist
+          sha256sum neko-aarch64-linux-android > neko-aarch64-linux-android.sha256
+          cat neko-aarch64-linux-android.sha256
+          cd ..
+          # SBOM sederhana: daftar crate dari Cargo.lock
+          python3 - <<'PY'
+          import re, json
+          text = open("Cargo.lock").read()
+          pkgs = re.findall(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"', text)
+          sbom = {"format": "neko-sbom-1", "packages": [
+              {"name": n, "version": v} for n, v in sorted(set(pkgs))]}
+          open("dist/sbom.json", "w").write(json.dumps(sbom, indent=2))
+          print(f"SBOM: {len(sbom['packages'])} paket")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neko-aarch64-linux-android
+          path: dist/
+          if-no-files-found: error
+
+  obscura-android:
+    name: Obscura Android (render, tanpa stealth)
+    if: github.event_name == 'workflow_dispatch' && inputs.obscura
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .obscura-build/obscura/target
+          key: obscura-android-${{ hashFiles('scripts/build-obscura-android.sh') }}
+          restore-keys: obscura-android-
+      - name: Pasang Android NDK r28
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28
+          add-to-path: false
+      - name: Build Obscura
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          OBSCURA_OUTDIR: ${{ github.workspace }}/dist-obscura
+        run: bash scripts/build-obscura-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obscura-aarch64-linux-android
+          path: dist-obscura/
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release (tag v*)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test-x86_64, build-aarch64-android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: neko-aarch64-linux-android
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/neko-aarch64-linux-android
+            dist/neko-aarch64-linux-android.sha256
+            dist/sbom.json
+          fail_on_unmatched_files: true

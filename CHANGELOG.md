@@ -1,0 +1,55 @@
+# Changelog
+
+Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
+Keep a Changelog; versi mengikuti SemVer.
+
+## [1.0.0] - 2026-12-18
+
+Rilis lengkap pertama: semua fitur dibangun terintegrasi dalam satu versi
+(bukan satu per satu) agar kontrak antarfitur tidak rusak di kemudian hari.
+
+### Ditambahkan
+
+- Inti agent satu binary Rust untuk Termux/ARM64: CLI + gateway Telegram
+  private chat, state SQLite WAL `synchronous=FULL` yang bisa resume,
+  intent log (aksi `running` saat restart menjadi `needs_reconciliation`,
+  tidak diulang otomatis), compaction sebagai batas keamanan.
+- Custom provider saja dengan 4 protokol (OpenAI Chat Completions, OpenAI
+  Responses, Anthropic Messages, Gemini GenerateContent), peran model,
+  kemampuan `auto`/`true`/`false`, contract probe per provider, fallback
+  hanya pada batas aman, state opaque provider dipertahankan.
+- Wizard `neko setup`: setiap langkah ada "Lewati dulu", di awal ada
+  "Lewati semua", "Mulai cepat", dan "Mulai dengan Telegram"; progres
+  tersimpan dan bisa dilanjutkan; config + secrets disimpan 0600; mode
+  non-interaktif `--skip-all` dan flag provider/Telegram untuk otomasi.
+- `neko doctor`: cek pasif (config, izin, integrity/FTS5/WAL, storage,
+  sidecar, bagian dilewati, Android/Termux, phantom/baterai, secret 0600),
+  aktif ringan (list_models + probe murah, Telegram getMe, web fetch), dan
+  mendalam (contract probe, browser doctor, backup/restore dry-run,
+  simulasi kill/resume intent). Setiap cek berstatus
+  siap/belum_diatur/tidak_didukung/rusak dengan dampak + perbaikan.
+- Backup tar.gz konsisten (VACUUM INTO + manifest hash + integrity_check),
+  enkripsi passphrase terautentikasi (NEKOENC1), restore dengan snapshot
+  pra-restore dan penetralan approval/antrean/intent lama; secret arsip
+  tidak menimpa diam-diam. Profil browser tidak pernah ikut backup.
+- Update terverifikasi tanda tangan ed25519 terhadap signer terpin,
+  anti-downgrade, checksum, backup pra-migrasi, pasang atomik, health check
+  `neko version`, rollback binary lama.
+- Tools shell/file/git/web/MCP/LSP/Termux:API, permission per tool,
+  browsing bertingkat fetch -> Obscura (utama) -> Chromium CDP (kedua) ->
+  Firefox/eksternal, snapshot accessibility, profil ephemeral/persistent,
+  serah terima manusia untuk CAPTCHA/2FA/pembayaran.
+- Memori Markdown + FTS5, learning dengan eval gate dan promosi otomatis
+  setelah lulus, skill/MCP hash pinning, recipe YAML + impor TOML,
+  subagent/multi-agent, cron + heartbeat sadar baterai/quiet hours,
+  mode gateway Andal/Hemat/Campuran, dashboard lokal opsional.
+- Logging terstruktur JSONL untuk setiap error dari tingkat sistem sampai
+  chat, dengan trace/task/session, dapat difilter lewat CLI/Telegram/
+  dashboard, secret diredaksi sebelum ditulis (termasuk mode debug).
+- Deteksi Android/Termux, baterai, wake-lock, petunjuk phantom process,
+  notifikasi dan buka URL lewat Termux:API.
+- `install.sh` satu baris Termux, pipeline build Obscura Android
+  (render tanpa stealth, V8 dari sumber) + spike contract test fixture
+  lokal, CI build/test x86_64 dan cross aarch64-linux-android API 24
+  NDK r28 dengan cek alignment 16KB, artifact + checksum + SBOM.
+- Verifikasi 2026-12-18: `cargo fmt --check` bersih, `cargo clippy --all-targets -- -D warnings` bersih (109 temuan awal diperbaiki, fitur yang sebelumnya mati dihubungkan: provider media/embedding, memori semantik, learning tool/candidate-code, skill trigger/rollback/curator, boot watchdog, dashboard task detail), test release hijau, cross-build `aarch64-linux-android` API 24 NDK r28 berhasil dengan alignment LOAD 0x4000, smoke setup --skip-all/doctor/status/run tanpa provider (error terstruktur tercatat)/logs --errors/backup/restore lulus. Installer kini mewajibkan checksum; workflow CI menjalankan fmt+clippy dan menerbitkan GitHub Release dari tag `v*`. Obscura Android belum terbukti di perangkat: build V8 dari sumber + spike di HP tetap gerbang bukti, doctor melaporkannya jujur dan browsing jatuh ke Chromium/fetch.
