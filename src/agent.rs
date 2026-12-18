@@ -9,9 +9,14 @@ use crate::util;
 
 /// Streaming text delta callback.
 pub type OnDelta = Box<dyn FnMut(&str)>;
-/// Tool progress callback: (label, status running|ok|error).
+/// Tool progress callback: (label, status running|ok|error). The label is
+/// produced by [`safe_tool_label`]: it never contains raw arguments, so it is
+/// safe for the CLI and for Telegram groups alike.
 pub type OnTool = Box<dyn FnMut(&str, &str)>;
-/// Approval callback: (summary, risk, action_hash) -> approved.
+/// Approval callback: (full_action_display, risk, exact_action_hash) ->
+/// approved once. "Selamanya" is NOT a tool-name grant: the UI records it via
+/// [`record_always_approval`] against `exact_action_hash`, which covers the
+/// summary + tool name + complete arguments of this one exact action.
 pub type ApproveFn = Box<dyn FnMut(&str, &str, &str) -> bool>;
 /// One provider plus its resolved key and secret headers, for fallback order.
 type ProviderProfile = (ProviderCfg, Option<String>, Vec<(String, String)>);
@@ -29,6 +34,124 @@ impl AgentCallbacks {
             approve: Box::new(move |_, _, _| approve_all),
         }
     }
+}
+
+/// Short, group-safe tool label: tool name + generic verb only. Raw
+/// arguments (paths, commands, URLs, file content) never appear, so the
+/// label is safe to stream to a Telegram group or a shared terminal.
+pub fn safe_tool_label(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(48)
+        .collect();
+    let name = if clean.is_empty() { "tool" } else { &clean };
+    let verb = match name {
+        "bash" | "shell" => "menjalankan perintah",
+        "read" | "file_read" | "read_file" => "membaca file",
+        "write" | "file_write" | "write_file" => "menulis file",
+        "edit" | "file_edit" | "edit_file" => "mengedit file",
+        "search" | "search_files" | "search_text" | "grep" => "mencari di workspace",
+        "browser" | "web" | "fetch" | "http" => "mengakses web",
+        "delegate" => "mendelegasikan subagent",
+        "mcp_call" => "memanggil tool MCP",
+        "git" | "git_undo" => "operasi git",
+        "memory" | "memory_search" | "memory_add" => "mengakses memori",
+        "skill_load" => "memuat skill",
+        "termux" => "perintah Termux",
+        _ => "menjalankan tool",
+    };
+    format!("{} — {}", name, verb)
+}
+
+/// Hash of ONE exact action: approval summary + tool name + complete
+/// arguments. "Izinkan selamanya" binds to this hash only — never to the
+/// tool name, so a different command/path/argument always prompts again.
+pub fn exact_action_hash(summary: &str, tool: &str, arguments: &Value) -> String {
+    util::sha256_hex(format!("{}\0{}\0{}", summary, tool, arguments).as_bytes())
+}
+
+fn always_key(action_hash: &str) -> String {
+    format!("approval_always:{}", action_hash)
+}
+
+/// Record an "izinkan selamanya" decision for this exact action hash.
+/// Called by the approval UI (CLI/Telegram) when the user picks that option;
+/// the agent then skips the prompt only for a byte-identical action.
+pub fn record_always_approval(db: &Db, action_hash: &str) {
+    if action_hash.len() >= 16 && action_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        store::meta_set(db, &always_key(action_hash), &util::now_ms().to_string());
+        LogRecord::new(
+            "info",
+            "agent",
+            "APPROVAL_ALWAYS_RECORDED",
+            "izin selamanya dicatat untuk satu aksi persis (hash)",
+        )
+        .field("action_hash", action_hash.to_string())
+        .emit();
+    }
+}
+pub fn is_always_approved(db: &Db, action_hash: &str) -> bool {
+    store::meta_get(db, &always_key(action_hash)).is_some()
+}
+#[allow(dead_code)]
+pub fn revoke_always_approval(db: &Db, action_hash: &str) {
+    let conn = db.lock().unwrap();
+    let _ = conn.execute(
+        "DELETE FROM meta WHERE k=?1",
+        rusqlite::params![always_key(action_hash)],
+    );
+}
+
+/// Full action shown to the approver: the summary plus the complete
+/// arguments (secrets redacted, truncation — if unavoidable — stated
+/// explicitly with the byte count; the hash always covers the whole action).
+fn full_action_display(summary: &str, tool: &str, arguments: &Value) -> String {
+    const MAX_DISPLAY: usize = 16_000;
+    let args_text = if let Some(cmd) = arguments.get("command").and_then(|c| c.as_str()) {
+        format!("perintah persis:\n{}", cmd)
+    } else if arguments.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+        "argumen: (tidak ada)".to_string()
+    } else {
+        format!(
+            "argumen persis:\n{}",
+            serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string())
+        )
+    };
+    let full = crate::log::redact(&format!(
+        "{}\nTool: {}\n{}\n(Rahasia di dalam aksi disamarkan; hash persetujuan mencakup aksi utuh.)",
+        summary, tool, args_text
+    ));
+    if full.len() > MAX_DISPLAY {
+        let mut end = MAX_DISPLAY;
+        while end > 0 && !full.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "{}…[tampilan terpotong, {} byte lagi tidak ditampilkan; hash mencakup seluruh aksi]",
+            &full[..end],
+            full.len() - end
+        )
+    } else {
+        full
+    }
+}
+
+/// One clean user-facing error line: redacted, single paragraph, no error
+/// code / trace id (those stay in the log file and TaskOutcome fields).
+fn clean_user_error(msg: &str) -> String {
+    let redacted = crate::log::redact(msg);
+    let first = redacted.lines().next().unwrap_or("").trim();
+    // strip a leading "[CODE] " if a lower layer embedded one
+    let first = if first.starts_with('[') {
+        match first.find("] ") {
+            Some(p) => first[p + 2..].trim(),
+            None => first,
+        }
+    } else {
+        first
+    };
+    util::truncate(first, 300)
 }
 
 pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
@@ -341,6 +464,9 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
     let started = util::now_ms();
     let mut steps_log: Vec<Value> = vec![];
     let mut last_tool_sig = String::new();
+    // Penolakan bersifat terminal untuk aksi persis itu dalam tugas ini:
+    // model yang mencoba lagi tidak memicu prompt berulang.
+    let mut denied_hashes: std::collections::HashSet<String> = Default::default();
     let mut repeat = 0;
     for step in 1..=cfg.agent.max_steps {
         if INTERRUPT.swap(false, Ordering::SeqCst) {
@@ -427,12 +553,13 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
                     .cause(e.message.clone())
                     .emit();
                 }
-                return fail(
-                    db,
-                    &e.code.clone(),
-                    format!("{} [{}] trace={}", e.message, e.code, trace),
-                    3,
-                );
+                // Satu error bersih ke user; retry/fallback sebelumnya
+                // senyap ke file log (provider.rs), tanpa kode/trace di chat.
+                let mut text = format!("⚠️ {}", clean_user_error(&e.message));
+                if let Some(h) = e.hint.as_deref().filter(|h| !h.trim().is_empty()) {
+                    text.push_str(&format!("\n💡 {}", clean_user_error(h)));
+                }
+                return fail(db, &e.code.clone(), text, 3);
             }
         };
         let cost = (resp.usage.input_tokens as f64 / 1e6) * brain.price_input_per_mtok
@@ -491,8 +618,36 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
                 &Value::Array(steps_log.clone()),
                 "",
             );
+            let mut text = text;
             if cfg.features.learning {
-                let _ = crate::learning::reflect_and_learn(cfg, secrets, db, paths, task_id);
+                let learned = crate::learning::reflect_and_learn(cfg, secrets, db, paths, task_id);
+                // Promosi learning wajib memberi tahu user lewat jalur
+                // jawaban yang sama (CLI/Telegram), bukan diam-diam.
+                if learned.get("decision").and_then(|d| d.as_str()) == Some("promoted") {
+                    let kind = learned
+                        .get("kind")
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("learning");
+                    let name = learned.get("name").and_then(|n| n.as_str()).unwrap_or("-");
+                    let note = format!(
+                        "🧠 Learning dipromosikan otomatis setelah lulus verifikasi/eval: {} \"{}\".",
+                        crate::log::redact(kind),
+                        crate::log::redact(name)
+                    );
+                    store::event(
+                        db,
+                        Some(session_id),
+                        Some(task_id),
+                        "learning_promoted_notified",
+                        "runtime",
+                        &note,
+                        &json!({"kind": kind, "name": name}),
+                    );
+                    if !text.trim().is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&note);
+                }
             }
             return TaskOutcome {
                 task_id: task_id.into(),
@@ -542,23 +697,55 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
                     3,
                 );
             }
-            (cb.on_tool)(
-                &format!(
-                    "{} {}",
-                    call.name,
-                    util::truncate(&call.arguments.to_string(), 60)
-                ),
-                "running",
-            );
-            let mut approve =
-                |summary: &str, risk: &str, hash: &str| (cb.approve)(summary, risk, hash);
+            let label = safe_tool_label(&call.name);
+            (cb.on_tool)(&label, "running");
+            let mut approve = |summary: &str, risk: &str, _tool_hash: &str| -> bool {
+                // Hash persis dari agent (summary+tool+argumen utuh), bukan
+                // hash parsial tool dan bukan nama tool.
+                let hash = exact_action_hash(summary, &call.name, &call.arguments);
+                if denied_hashes.contains(&hash) {
+                    LogRecord::new(
+                        "warn",
+                        "agent",
+                        "APPROVAL_DENIED_TERMINAL",
+                        "aksi persis yang sudah ditolak diminta lagi; ditolak tanpa prompt ulang",
+                    )
+                    .task(task_id)
+                    .session(session_id)
+                    .field("action_hash", hash.clone())
+                    .emit();
+                    return false;
+                }
+                if is_always_approved(db, &hash) {
+                    LogRecord::new(
+                        "info",
+                        "agent",
+                        "APPROVAL_ALWAYS_APPLIED",
+                        "izin selamanya untuk aksi persis ini dipakai; tanpa prompt",
+                    )
+                    .task(task_id)
+                    .session(session_id)
+                    .field("action_hash", hash.clone())
+                    .emit();
+                    return true;
+                }
+                let display = full_action_display(summary, &call.name, &call.arguments);
+                let approved = (cb.approve)(&display, risk, &hash);
+                if !approved {
+                    denied_hashes.insert(hash);
+                }
+                approved
+            };
             let result = crate::tools::execute(cfg, secrets, db, &ctx, call, &mut approve);
-            (cb.on_tool)(&call.name, if result.ok { "ok" } else { "error" });
+            (cb.on_tool)(&label, if result.ok { "ok" } else { "error" });
             steps_log
                 .push(json!({"tool": call.name, "ok": result.ok, "error_code": result.error_code}));
             if !result.ok {
                 if let Some(code) = &result.error_code {
-                    if code == "APPROVAL_DENIED" {
+                    if code == "TOOL_APPROVAL_DENIED"
+                        || code == "APPROVAL_DENIED"
+                        || code == "BROWSER_APPROVAL_DENIED"
+                    {
                         store::task_update(
                             db,
                             task_id,
@@ -571,8 +758,8 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
                             task_id: task_id.into(),
                             status: "blocked".into(),
                             text: format!(
-                                "Approval ditolak untuk {}. [APPROVAL_DENIED] trace={}",
-                                call.name, trace
+                                "⛔ Persetujuan ditolak untuk {}; aksi tidak dijalankan dan tidak akan diminta lagi dalam tugas ini.",
+                                safe_tool_label(&call.name)
                             ),
                             error_code: Some("APPROVAL_DENIED".into()),
                             trace_id: trace.into(),
@@ -589,7 +776,7 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
                             Some(&result.output),
                         );
                         return TaskOutcome { task_id: task_id.into(), status: "needs_reconciliation".into(),
-                            text: format!("Hasil aksi tidak diketahui, tidak diulang. [NEEDS_RECONCILIATION] trace={}", trace),
+                            text: "⚠️ Hasil aksi tidak diketahui, jadi tidak diulang. Periksa keadaan sebelum melanjutkan.".into(),
                             error_code: Some("NEEDS_RECONCILIATION".into()), trace_id: trace.into(), exit_code: 6 };
                     }
                 }
@@ -759,5 +946,59 @@ pub fn run_task_simple(
         ToolResult::ok(out.text)
     } else {
         ToolResult::err(out.error_code.as_deref().unwrap_or("TASK_FAILED"), out.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_label_has_no_raw_arguments() {
+        // Label hanya dari nama tool; argumen tidak pernah masuk.
+        let label = safe_tool_label("bash");
+        assert_eq!(label, "bash — menjalankan perintah");
+        assert!(!label.contains("rm"));
+        assert_eq!(safe_tool_label("read"), "read — membaca file");
+        // nama aneh disanitasi
+        assert!(!safe_tool_label("x; rm -rf /").contains(';'));
+        assert!(!safe_tool_label("x; rm -rf /").contains('/'));
+    }
+
+    #[test]
+    fn exact_hash_binds_to_full_action_not_tool_name() {
+        let a = exact_action_hash("bash: ls", "bash", &json!({"command": "ls -la"}));
+        let b = exact_action_hash("bash: ls", "bash", &json!({"command": "ls -la /etc"}));
+        let c = exact_action_hash(
+            "bash: ls",
+            "bash",
+            &json!({"command": "ls -la", "cwd": "/tmp"}),
+        );
+        assert_ne!(a, b, "perintah beda harus prompt lagi");
+        assert_ne!(a, c, "cwd beda harus prompt lagi");
+        assert_eq!(
+            a,
+            exact_action_hash("bash: ls", "bash", &json!({"command": "ls -la"}))
+        );
+    }
+
+    #[test]
+    fn full_display_shows_whole_action_redacted() {
+        let cmd = format!(
+            "curl -H 'x-api-key: supersecret123' https://x.test/{}",
+            "a".repeat(500)
+        );
+        let d = full_action_display("bash (kirim keluar)", "bash", &json!({"command": cmd}));
+        assert!(!d.contains("supersecret123"), "{}", d);
+        assert!(d.contains(&"a".repeat(500)), "aksi utuh harus tampil");
+        assert!(d.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn clean_error_strips_code_and_secret() {
+        let e = clean_user_error("[PROVIDER_HTTP_401] gagal api_key=supersecret123\ndetail trace");
+        assert!(!e.contains("PROVIDER_HTTP_401"), "{}", e);
+        assert!(!e.contains("supersecret123"), "{}", e);
+        assert!(!e.contains("trace"), "{}", e);
     }
 }

@@ -36,6 +36,104 @@ struct App {
     paths: Paths,
 }
 
+// ---------- helper tampilan manusiawi ----------
+
+fn has_json(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
+}
+fn print_json(v: &Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+/// Potong per karakter (aman UTF-8) dengan elipsis, untuk layar sempit.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+fn narrow() -> bool {
+    ui::term_width() < 56
+}
+/// Satu baris daftar adaptif: layar lebar satu baris, sempit dua baris
+/// (judul, lalu meta terindentasi terbungkus) supaya tidak meluber.
+fn list_row(icon: &str, title: &str, meta: &str) {
+    let w = ui::term_width();
+    let head = if icon.is_empty() {
+        title.to_string()
+    } else {
+        format!("{} {}", icon, title)
+    };
+    if meta.is_empty() {
+        println!("{}", clip(&head, w));
+    } else if narrow() || head.chars().count() + 2 + meta.chars().count() > w {
+        println!("{}", clip(&head, w));
+        println!("{}", ui::wrap(meta, w, "    "));
+    } else {
+        println!("{}  {}", head, ui::gray(meta));
+    }
+}
+fn empty_state(msg: &str, hint: &str) {
+    println!("{}", ui::gray(msg));
+    if !hint.is_empty() {
+        println!("  {}", ui::cyan(hint));
+    }
+}
+/// Status teknis -> bahasa manusiawi.
+fn status_label(status: &str) -> &str {
+    match status {
+        "completed" | "done" | "success" => "selesai",
+        "running" | "executing_tools" | "calling_model" => "jalan",
+        "queued" | "pending" => "antre",
+        "failed" | "error" => "gagal",
+        "paused" => "dijeda",
+        "scheduled" => "terjadwal",
+        "active" => "aktif",
+        "review" => "ditinjau",
+        "draft" => "draf",
+        "siap" => "siap",
+        "belum_diatur" => "belum diatur",
+        "tidak_didukung" => "tidak didukung",
+        "rusak" => "rusak",
+        "degradasi" => "sebagian siap",
+        "promoted" => "dipromosikan",
+        "rejected" => "ditolak",
+        "rollback" => "di-rollback",
+        "verified_not_promoted" => "terverifikasi, belum dipromosikan",
+        other => other,
+    }
+}
+fn human_bytes(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1} MB", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1} KB", n as f64 / 1_000.0)
+    } else {
+        format!("{} B", n)
+    }
+}
+
+/// Selama tugas/cek berjalan, log warn/error tidak boleh bocor ke terminal
+/// chat (merusak stream + spinner) atau mengotori output --json. Log tetap
+/// tertulis ke file; yang dimatikan hanya cermin stderr-nya (log.rs).
+/// Guard RAII: keadaan semula dipulihkan di semua jalur.
+struct StderrGuard {
+    was_enabled: bool,
+}
+impl StderrGuard {
+    fn new() -> Self {
+        let was_enabled = log::stderr_enabled();
+        log::set_stderr_enabled(false);
+        StderrGuard { was_enabled }
+    }
+}
+impl Drop for StderrGuard {
+    fn drop(&mut self) {
+        log::set_stderr_enabled(self.was_enabled);
+    }
+}
+
 fn boot() -> App {
     let paths = Paths::new();
     let cfg = config::load_config(&paths);
@@ -97,6 +195,11 @@ fn install_signal_handlers() {
 }
 
 fn main() {
+    // CLI yang di-pipe (mis. `neko logs | head`) mati diam, bukan panic.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     install_signal_handlers();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = real_main(&args);
@@ -147,7 +250,7 @@ fn print_help() {
         VERSION
     );
     println!("Pemakaian:");
-    for (c, d) in [
+    let rows: [(&str, &str); 24] = [
         (
             "neko / neko chat",
             "chat interaktif (pertama kali membuka setup)",
@@ -162,7 +265,7 @@ fn print_help() {
         ),
         ("neko config [show|path]", "lihat konfigurasi"),
         (
-            "neko provider list|add|test [--deep]",
+            "neko provider list|add|test [--deep] [--json]",
             "kelola custom provider",
         ),
         ("neko model [MODEL]", "lihat/ganti model aktif"),
@@ -170,37 +273,59 @@ fn print_help() {
             "neko gateway start|stop|restart|status",
             "gateway Telegram+cron+heartbeat+dashboard",
         ),
+        (
+            "neko dashboard [--open]",
+            "URL dashboard lokal (bila aktif)",
+        ),
         ("neko status", "status aktivasi, provider, gateway, antrean"),
-        ("neko doctor [--deep]", "diagnosis bertingkat"),
+        (
+            "neko doctor [--active] [--deep] [--json]",
+            "diagnosis bertingkat",
+        ),
         (
             "neko logs [--errors] [--follow] [--json] [--limit N]",
             "log terstruktur [--component X] [--task X] [--session X]",
         ),
-        ("neko sessions | tasks", "daftar sesi/tugas"),
-        ("neko cron list|add|remove", "jadwal"),
-        ("neko skills list|show|test", "skills"),
+        ("neko sessions | tasks [--json]", "daftar sesi/tugas"),
+        ("neko cron list|add|remove [--json]", "jadwal"),
+        ("neko skills list|show|test [--json]", "skills"),
         ("neko memory search|show|forget", "memori"),
-        ("neko mcp list|add|test", "MCP server"),
+        ("neko mcp list|add|test [--json]", "MCP server"),
         (
-            "neko browser [status|doctor]",
+            "neko browser [status|doctor] [--json]",
             "browser Obscura/Chromium (tanpa argumen: doctor)",
         ),
         (
-            "neko backup [--out FILE] [--include-secrets]",
+            "neko backup [--out FILE] [--include-secrets] [--json]",
             "backup konsisten + manifest [--passphrase X]",
         ),
         (
-            "neko restore FILE [--dry-run] [--passphrase X]",
+            "neko restore FILE [--dry-run] [--passphrase X] [--json]",
             "restore teruji",
         ),
-        ("neko update", "update bertanda tangan + rollback"),
-        ("neko eval [SUITE]", "eval learning (default: all)"),
-        ("neko learn", "ledger learning terakhir"),
+        (
+            "neko update [--check] [--json]",
+            "update bertanda tangan + rollback",
+        ),
+        ("neko eval [SUITE] [--json]", "eval learning (default: all)"),
+        ("neko learn [--json]", "ledger learning terakhir"),
         ("neko version | help", "versi / bantuan ini"),
-    ] {
-        println!("  {:55} {}", c, d);
+        (
+            "di chat: /settings gateway hemat",
+            "ubah pengaturan langsung (juga nama/dashboard/heartbeat/learning/notifikasi)",
+        ),
+    ];
+    let w = ui::term_width();
+    for (c, d) in rows {
+        if narrow() {
+            println!("  {}", clip(c, w.saturating_sub(2)));
+            println!("{}", ui::wrap(d, w, "      "));
+        } else {
+            println!("  {:55} {}", clip(c, 55), clip(d, w.saturating_sub(59)));
+        }
     }
-    println!("\nExit code run: 0 sukses, 2 error user/config, 3 provider/tool, 4 approval ditolak, 5 interupsi, 6 hasil tidak diketahui");
+    println!("\nTanpa --json semua perintah menampilkan ringkasan manusiawi; --json untuk mesin.");
+    println!("Exit code run: 0 sukses, 2 error user/config, 3 provider/tool, 4 approval ditolak, 5 interupsi, 6 hasil tidak diketahui");
 }
 
 fn dispatch(app: &mut App, args: &[String]) -> i32 {
@@ -214,11 +339,27 @@ fn dispatch(app: &mut App, args: &[String]) -> i32 {
         "provider" => cmd_provider(app, &rest),
         "model" => cmd_model(app, &rest),
         "gateway" => cmd_gateway(app, &rest),
+        "dashboard" => cmd_dashboard(app, &rest),
         "status" => cmd_status(app),
         "doctor" => {
             let deep = rest.iter().any(|a| a == "--deep");
-            let report = doctor::doctor(&app.cfg, &app.secrets, &app.db, &app.paths, deep);
-            print_doctor(&report);
+            let active = deep || rest.iter().any(|a| a == "--active");
+            let report = {
+                let _guard = StderrGuard::new();
+                doctor::doctor_with_active(
+                    &app.cfg,
+                    &app.secrets,
+                    &app.db,
+                    &app.paths,
+                    active,
+                    deep,
+                )
+            };
+            if has_json(&rest) {
+                print_json(&report);
+            } else {
+                print_doctor(&report);
+            }
             if report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 0
             } else {
@@ -227,86 +368,114 @@ fn dispatch(app: &mut App, args: &[String]) -> i32 {
         }
         "logs" => cmd_logs(app, &rest),
         "sessions" => {
-            for s in store::list_sessions(&app.db, 30) {
-                println!(
-                    "{}  {}  {}",
-                    s["id"].as_str().unwrap_or(""),
-                    s["status"].as_str().unwrap_or(""),
-                    s["title"].as_str().unwrap_or("")
+            let sessions = store::list_sessions(&app.db, 30);
+            if has_json(&rest) {
+                print_json(&Value::Array(sessions));
+                return 0;
+            }
+            if sessions.is_empty() {
+                empty_state("Belum ada sesi.", "Mulai chat dengan `neko`.");
+            }
+            for s in &sessions {
+                let updated = s["updated_ms"].as_i64().unwrap_or(0);
+                list_row(
+                    "•",
+                    s["title"].as_str().unwrap_or("(tanpa judul)"),
+                    &format!(
+                        "{} · {} · {}",
+                        status_label(s["status"].as_str().unwrap_or("")),
+                        app.cfg.fmt_local(updated),
+                        s["id"].as_str().unwrap_or("")
+                    ),
                 );
             }
             0
         }
-        "tasks" => cmd_tasks(app),
+        "tasks" => cmd_tasks(app, &rest),
         "cron" => cmd_cron(app, &rest),
         "skills" => cmd_skills(app, &rest),
         "memory" => cmd_memory(app, &rest),
         "mcp" => cmd_mcp(app, &rest),
-        "browser" => match rest.first().map(|s| s.as_str()) {
-            Some("status") => {
-                let r = browser::browser_tool(
-                    &app.cfg,
-                    &app.paths,
-                    &json!({"action": "status"}),
-                    &mut |_, _, _| false,
-                );
-                println!("{}", r.output);
-                if r.ok {
+        "browser" => cmd_browser(app, &rest),
+        "backup" => cmd_backup(app, &rest),
+        "restore" => cmd_restore(app, &rest),
+        "update" => {
+            let result = {
+                let _guard = StderrGuard::new();
+                backup::update(&app.cfg, &app.secrets, &app.db, &app.paths, &rest)
+            };
+            match result {
+                Ok(v) => {
+                    if has_json(&rest) {
+                        print_json(&v);
+                    } else {
+                        print_update(&v);
+                    }
                     0
-                } else {
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        ui::error_box("UPDATE_FAILED", &log::current_trace(), None, &e)
+                    );
                     3
                 }
             }
-            Some("doctor") | None => {
-                let report = browser::doctor(&app.cfg, &app.paths);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-                0
-            }
-            Some(other) => {
-                LogRecord::new(
-                    "error",
-                    "cli",
-                    "CLI_UNKNOWN_SUBCOMMAND",
-                    format!("subperintah browser tidak dikenal: {}", other),
-                )
-                .hint("pakai: neko browser [status|doctor]")
-                .emit();
-                eprintln!("Pakai: neko browser [status|doctor]");
-                2
-            }
-        },
-        "backup" => cmd_backup(app, &rest),
-        "restore" => cmd_restore(app, &rest),
-        "update" => match backup::update(&app.cfg, &app.secrets, &app.db, &app.paths, &rest) {
-            Ok(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                0
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    ui::error_box("UPDATE_FAILED", &log::current_trace(), None, &e)
-                );
-                3
-            }
-        },
+        }
         "eval" => {
-            let suite = rest.first().map(|s| s.as_str()).unwrap_or("all");
-            let v = learning::run_eval(&app.cfg, &app.secrets, &app.db, &app.paths, suite);
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-            if v.get("passed").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let suite = rest
+                .iter()
+                .find(|a| !a.starts_with("--"))
+                .map(|s| s.as_str())
+                .unwrap_or("all");
+            let v = {
+                let _guard = StderrGuard::new();
+                learning::run_eval(&app.cfg, &app.secrets, &app.db, &app.paths, suite)
+            };
+            if has_json(&rest) {
+                print_json(&v);
+            } else {
+                print_eval("Eval learning", &v);
+            }
+            if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
                 0
             } else {
                 3
             }
         }
         "learn" => {
-            let v = learning::ledger(&app.db, 30);
-            for row in v {
-                println!("{}", row);
+            let rows = learning::ledger(&app.db, 30);
+            if has_json(&rest) {
+                print_json(&Value::Array(rows));
+                return 0;
+            }
+            if rows.is_empty() {
+                empty_state(
+                    "Belum ada catatan learning.",
+                    "Learning berjalan otomatis setelah tugas selesai.",
+                );
+            }
+            for row in &rows {
+                let decision = row["decision"].as_str().unwrap_or("");
+                let icon = match decision {
+                    "promoted" => ui::green("✓"),
+                    "rejected" | "rollback" => ui::red("✗"),
+                    _ => ui::amber("○"),
+                };
+                list_row(
+                    &icon,
+                    &format!(
+                        "{} {} — {}",
+                        row["kind"].as_str().unwrap_or(""),
+                        row["target"].as_str().unwrap_or(""),
+                        status_label(decision)
+                    ),
+                    &format!(
+                        "{} · {}",
+                        app.cfg.fmt_local(row["ts_ms"].as_i64().unwrap_or(0)),
+                        clip(row["detail"].as_str().unwrap_or(""), 80)
+                    ),
+                );
             }
             0
         }
@@ -327,26 +496,286 @@ fn dispatch(app: &mut App, args: &[String]) -> i32 {
 
 fn print_doctor(report: &Value) {
     println!("{}", ui::green("Doctor NekoAgent"));
-    if let Some(checks) = report.get("checks").and_then(|c| c.as_array()) {
-        for c in checks {
-            let status = c.get("status").and_then(|s| s.as_str()).unwrap_or("?");
-            let icon = match status {
-                "siap" => ui::green("✓"),
-                "belum_diatur" => ui::amber("○"),
-                "tidak_didukung" => ui::gray("–"),
-                _ => ui::red("✗"),
-            };
-            println!(
-                "{} {:28} {}",
-                icon,
-                c.get("name").and_then(|n| n.as_str()).unwrap_or(""),
-                ui::gray(c.get("dampak").and_then(|d| d.as_str()).unwrap_or(""))
-            );
-            if status != "siap" {
-                if let Some(fix) = c.get("perbaikan").and_then(|f| f.as_str()) {
-                    println!("   {}", ui::cyan(&format!("→ {}", fix)));
+    let checks = report
+        .get("checks")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for c in &checks {
+        let status = c.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+        let optional = c.get("opsional").and_then(|v| v.as_bool()).unwrap_or(false);
+        let icon = match status {
+            "siap" => ui::green("✓"),
+            "belum_diatur" if optional => ui::gray("○"),
+            "belum_diatur" => ui::amber("○"),
+            "tidak_didukung" => ui::gray("–"),
+            _ => ui::red("✗"),
+        };
+        let label = c
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| c.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+        list_row(
+            &icon,
+            label,
+            c.get("dampak").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        // Perbaikan hanya untuk yang rusak / penting belum diatur;
+        // opsional yang belum diatur tidak membanjiri layar.
+        if status == "rusak" || (status == "belum_diatur" && !optional) {
+            if let Some(fix) = c.get("perbaikan").and_then(|v| v.as_str()) {
+                if fix != "-" {
+                    println!(
+                        "{}",
+                        ui::wrap(&format!("→ {}", fix), ui::term_width(), "    ")
+                    );
                 }
             }
+        }
+    }
+    if let Some(r) = report.get("ringkasan") {
+        println!(
+            "{}",
+            ui::gray(&format!(
+                "{} cek: {} siap · {} rusak · {} belum diatur · {} tidak didukung",
+                r["total"], r["siap"], r["rusak"], r["belum_diatur"], r["tidak_didukung"]
+            ))
+        );
+    }
+    if let Some(k) = report.get("kesimpulan").and_then(|v| v.as_str()) {
+        let rusak = report["ringkasan"]["rusak"].as_u64().unwrap_or(0);
+        println!(
+            "{} {}",
+            if rusak > 0 {
+                ui::red("✗")
+            } else {
+                ui::green("✓")
+            },
+            k
+        );
+    }
+    println!(
+        "{}",
+        ui::gray("Detail tiap cek: `neko logs --component doctor`")
+    );
+}
+
+fn print_eval(title: &str, v: &Value) {
+    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    println!(
+        "{} {} — {}/{} lulus (suite {})",
+        if ok { ui::green("✓") } else { ui::red("✗") },
+        title,
+        v["passed"],
+        v["total"],
+        v["suite"].as_str().unwrap_or("all")
+    );
+    if let Some(cases) = v.get("cases").and_then(|c| c.as_array()) {
+        for case in cases {
+            let passed = case["passed"].as_bool().unwrap_or(false);
+            if passed && !narrow() {
+                continue; // layar lebar pun cukup ringkasan; gagal selalu tampil
+            }
+            if passed {
+                continue;
+            }
+            list_row(
+                &ui::red("✗"),
+                case["id"].as_str().unwrap_or(""),
+                &format!(
+                    "{} · {}",
+                    case["category"].as_str().unwrap_or(""),
+                    clip(case["input"].as_str().unwrap_or(""), 70)
+                ),
+            );
+        }
+    }
+    if v["judge_used"].as_bool().unwrap_or(false) {
+        println!(
+            "{}",
+            ui::gray("Judge provider ikut menilai (sinyal kedua).")
+        );
+    }
+}
+
+fn print_update(v: &Value) {
+    match v["status"].as_str().unwrap_or("") {
+        "terbaru" => println!(
+            "{} Sudah versi terbaru ({})",
+            ui::green("✓"),
+            v["current"].as_str().unwrap_or("?")
+        ),
+        "tersedia" => {
+            println!(
+                "{} Update tersedia: {} → {}",
+                ui::amber("○"),
+                v["current"].as_str().unwrap_or("?"),
+                v["version"].as_str().unwrap_or("?")
+            );
+            if let Some(notes) = v["notes"].as_str() {
+                if !notes.is_empty() {
+                    println!("{}", ui::wrap(notes, ui::term_width(), "  "));
+                }
+            }
+            println!("  Pasang dengan `neko update`.");
+        }
+        "terpasang" => {
+            println!(
+                "{} Update terpasang: {} → {}",
+                ui::green("✓"),
+                v["current"].as_str().unwrap_or("?"),
+                v["version"].as_str().unwrap_or("?")
+            );
+            if v["restart_required"].as_bool().unwrap_or(false) {
+                println!("  Restart gateway agar versi baru jalan: `neko gateway restart`");
+            }
+        }
+        other => println!("Update: {}", status_label(other)),
+    }
+}
+
+fn cmd_browser(app: &App, args: &[String]) -> i32 {
+    match args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(|s| s.as_str())
+    {
+        Some("status") => {
+            let r = browser::browser_tool(
+                &app.cfg,
+                &app.paths,
+                &json!({"action": "status"}),
+                &mut |_, _, _| false,
+            );
+            if has_json(args) {
+                println!("{}", r.output);
+            } else if let Ok(v) = serde_json::from_str::<Value>(&r.output) {
+                if v["open"].as_bool().unwrap_or(false) {
+                    list_row(
+                        &ui::green("●"),
+                        &format!("Browser terbuka ({})", v["engine"].as_str().unwrap_or("?")),
+                        v["url"].as_str().unwrap_or(""),
+                    );
+                } else {
+                    empty_state(
+                        "Browser belum terbuka.",
+                        v["hint"]
+                            .as_str()
+                            .unwrap_or("Aksi navigate akan membukanya."),
+                    );
+                }
+            } else {
+                println!("{}", r.output);
+            }
+            if r.ok {
+                0
+            } else {
+                3
+            }
+        }
+        Some("doctor") | None => {
+            let report = {
+                let _guard = StderrGuard::new();
+                browser::doctor(&app.cfg, &app.paths)
+            };
+            if has_json(args) {
+                print_json(&report);
+                return 0;
+            }
+            println!("{}", ui::green("Doctor browser"));
+            list_row(
+                "•",
+                "Mesin utama",
+                &format!(
+                    "{} (cadangan {})",
+                    report["primary_engine"].as_str().unwrap_or("?"),
+                    report["fallback_engine"].as_str().unwrap_or("?")
+                ),
+            );
+            let mut any_found = false;
+            if let Some(engines) = report["engines"].as_array() {
+                for e in engines {
+                    let found = e["found"].as_bool().unwrap_or(false);
+                    any_found |= found;
+                    list_row(
+                        &if found {
+                            ui::green("✓")
+                        } else {
+                            ui::gray("○")
+                        },
+                        e["engine"].as_str().unwrap_or("?"),
+                        if found {
+                            e["version"].as_str().unwrap_or("")
+                        } else {
+                            e["hint"].as_str().unwrap_or("tidak ditemukan")
+                        },
+                    );
+                }
+            }
+            let fixture = &report["cdp_contract_fixture"];
+            if fixture["ok"].as_bool().unwrap_or(false) {
+                println!("{} Tes CDP lokal lulus", ui::green("✓"));
+            } else if any_found {
+                println!(
+                    "{} Tes CDP lokal gagal: {}",
+                    ui::red("✗"),
+                    clip(fixture["error"].as_str().unwrap_or("lihat log"), 100)
+                );
+            } else {
+                empty_state(
+                    "Tidak ada binary browser; hanya web fetch statis yang jalan.",
+                    "Pasang Obscura/Chromium atau set path di config [browser].",
+                );
+            }
+            0
+        }
+        Some(other) => {
+            LogRecord::new(
+                "error",
+                "cli",
+                "CLI_UNKNOWN_SUBCOMMAND",
+                format!("subperintah browser tidak dikenal: {}", other),
+            )
+            .hint("pakai: neko browser [status|doctor]")
+            .emit();
+            eprintln!("Pakai: neko browser [status|doctor] [--json]");
+            2
+        }
+    }
+}
+
+fn cmd_dashboard(app: &App, args: &[String]) -> i32 {
+    match app.cfg.dashboard_url() {
+        Some(url) => {
+            if !dashboard_token_ok(app) {
+                empty_state(
+                    "Dashboard aktif tapi token belum diatur, jadi belum jalan.",
+                    "Isi token acak min. 12 karakter di secrets.toml (NEKO_DASHBOARD_TOKEN) atau `neko setup` bagian dashboard.",
+                );
+                return 2;
+            }
+            println!("Dashboard: {}", ui::cyan(&url));
+            if !gateway_running(&app.paths) {
+                println!(
+                    "{}",
+                    ui::amber("Gateway mati — jalankan `neko gateway start` dulu.")
+                );
+            }
+            if args.iter().any(|a| a == "--open") {
+                if android::open_url(&url) {
+                    println!("Membuka di browser…");
+                } else {
+                    println!("Tidak bisa membuka otomatis; salin URL di atas.");
+                }
+            }
+            0
+        }
+        None => {
+            empty_state(
+                "Dashboard belum aktif.",
+                "Aktifkan di chat dengan `/settings dashboard on`, lalu `neko gateway restart`.",
+            );
+            2
         }
     }
 }
@@ -358,39 +787,62 @@ fn cmd_status(app: &App) -> i32 {
         .provider_for_role("brain")
         .map(|p| format!("{}/{}", p.name, p.model))
         .unwrap_or_else(|| "belum diatur".into());
-    println!(
-        "{}",
-        ui::header(
-            VERSION,
-            &model,
-            &app.cfg.power.gateway_mode,
-            android::battery_percent(),
-            "utama",
-            None
-        )
-    );
-    println!(
-        "aktivasi   {}",
-        report.get("state").and_then(|s| s.as_str()).unwrap_or("?")
+    if narrow() {
+        println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
+        list_row("•", "Model", &model);
+    } else {
+        println!(
+            "{}",
+            ui::header(
+                VERSION,
+                &model,
+                &app.cfg.power.gateway_mode,
+                android::battery_percent(),
+                "utama",
+                None
+            )
+        );
+    }
+    list_row(
+        "•",
+        "Aktivasi",
+        status_label(report.get("state").and_then(|s| s.as_str()).unwrap_or("?")),
     );
     let skipped = app.cfg.skipped_sections();
     if !skipped.is_empty() {
-        println!("dilewati   {}", ui::amber(&skipped.join(", ")));
+        list_row("•", "Belum diatur", &skipped.join(", "));
     }
-    println!(
-        "gateway    {}",
-        if gateway_running(&app.paths) {
-            ui::green("jalan")
+    let running = gateway_running(&app.paths);
+    list_row(
+        &if running {
+            ui::green("●")
         } else {
-            ui::gray("mati")
-        }
+            ui::gray("○")
+        },
+        "Gateway",
+        &format!(
+            "{} · mode {}{}",
+            if running { "jalan" } else { "mati" },
+            app.cfg.gateway_mode_label(),
+            gateway_pid(&app.paths)
+                .filter(|_| running)
+                .map(|pid| format!(" · pid {}", pid))
+                .unwrap_or_default()
+        ),
     );
+    if let Some(url) = app.cfg.dashboard_url() {
+        if dashboard_token_ok(app) {
+            list_row("•", "Dashboard", &url);
+        } else {
+            list_row("•", "Dashboard", "aktif, token belum diatur — belum jalan");
+        }
+    }
     let unknown = store::unknown_intents(&app.db);
     if !unknown.is_empty() {
         println!(
             "{}",
             ui::red(&format!(
-                "⚠ {} aksi hasil tidak diketahui (needs_reconciliation)",
+                "⚠ {} aksi hasil tidak diketahui — periksa sebelum mengulang aksi itu",
                 unknown.len()
             ))
         );
@@ -406,10 +858,34 @@ fn cmd_status(app: &App) -> i32 {
     if !errors.is_empty() {
         println!("\n{}", ui::red("Error terakhir:"));
         for e in &errors {
-            println!("  {}", log::render_colored(e));
+            println!("{}", human_log_line(app, e));
         }
+        println!("{}", ui::gray("Detail: `neko logs --errors`"));
     }
     0
+}
+
+/// Baris log manusiawi: jam lokal, ikon level, komponen, kode, pesan.
+fn human_log_line(app: &App, rec: &LogRecord) -> String {
+    let icon = match rec.level.as_str() {
+        "error" | "fatal" => ui::red("✗"),
+        "warn" => ui::amber("⚠"),
+        "info" => ui::cyan("•"),
+        _ => ui::gray("·"),
+    };
+    let head = format!(
+        "{} {} {} {}",
+        icon,
+        app.cfg.fmt_local_time(rec.ts_ms),
+        rec.component,
+        rec.code
+    );
+    let w = ui::term_width();
+    if narrow() || head.chars().count() + 3 + rec.message.chars().count() > w {
+        format!("{}\n{}", clip(&head, w), ui::wrap(&rec.message, w, "    "))
+    } else {
+        format!("{} — {}", head, rec.message)
+    }
 }
 
 fn cmd_config(app: &App, args: &[String]) -> i32 {
@@ -450,20 +926,94 @@ fn cmd_config(app: &App, args: &[String]) -> i32 {
     }
 }
 
+fn print_provider_test(p: &config::ProviderCfg, v: &Value) {
+    println!("{} {} · {}", ui::green("◆"), ui::green(&p.name), p.model);
+    let cap_label = |k: &str| -> String {
+        match k {
+            "tool_calling" => "tool calling".into(),
+            "models_list" => "daftar model".into(),
+            "model_listed" => "model terdaftar".into(),
+            "streaming" => "streaming".into(),
+            "vision" => "vision".into(),
+            "transcription" => "transkripsi".into(),
+            "text_to_speech" => "text-to-speech".into(),
+            "embedding" => "embedding".into(),
+            other => other.replace('_', " "),
+        }
+    };
+    if let Some(caps) = v["capabilities"].as_object() {
+        if caps.is_empty() {
+            empty_state(
+                "  Belum ada hasil kemampuan.",
+                "Periksa koneksi dan API key.",
+            );
+        }
+        for (name, cap) in caps {
+            let status = cap["status"].as_str().unwrap_or("unknown");
+            let icon = match status {
+                "supported" => ui::green("✓"),
+                "unsupported" => ui::red("✗"),
+                _ => ui::amber("○"),
+            };
+            let status_id = match status {
+                "supported" => "didukung",
+                "unsupported" => "tidak didukung",
+                _ => "belum diketahui",
+            };
+            list_row(
+                &icon,
+                &cap_label(name),
+                &format!(
+                    "{} · {}",
+                    status_id,
+                    clip(cap["detail"].as_str().unwrap_or(""), 80)
+                ),
+            );
+        }
+    }
+    if let Some(errors) = v["errors"].as_array() {
+        for e in errors {
+            println!(
+                "{}",
+                ui::wrap(
+                    &format!(
+                        "✗ {}: {}",
+                        e["step"].as_str().unwrap_or("tes"),
+                        clip(e["message"].as_str().unwrap_or("gagal"), 120)
+                    ),
+                    ui::term_width(),
+                    "  "
+                )
+            );
+        }
+    }
+    if v["cached"].as_bool().unwrap_or(false) {
+        println!(
+            "{}",
+            ui::gray("  (hasil cache; --deep untuk tes ulang penuh)")
+        );
+    }
+}
+
 fn cmd_provider(app: &mut App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("list") | None => {
             if app.cfg.providers.is_empty() {
-                println!("Belum ada custom provider. Jalankan `neko setup`.");
+                empty_state(
+                    "Belum ada custom provider.",
+                    "Jalankan `neko setup` untuk menambah provider.",
+                );
             }
             for p in &app.cfg.providers {
-                println!(
-                    "{}  {}  {}  model={}  roles={}",
-                    ui::green(&p.name),
-                    p.protocol,
-                    p.base_url,
-                    p.model,
-                    p.roles.join(",")
+                list_row(
+                    &ui::green("●"),
+                    &format!("{} · {}", p.name, p.model),
+                    &format!(
+                        "{} · {} · peran {}",
+                        p.protocol,
+                        p.base_url,
+                        p.roles.join(",")
+                    ),
                 );
             }
             0
@@ -504,8 +1054,16 @@ fn cmd_provider(app: &mut App, args: &[String]) -> i32 {
             }
         }
         Some("test") => {
+            if app.cfg.providers.is_empty() {
+                empty_state(
+                    "Belum ada provider untuk dites.",
+                    "Jalankan `neko setup` dulu.",
+                );
+                return 2;
+            }
             let deep = args.iter().any(|a| a == "--deep");
             let mut all_ok = true;
+            let mut reports = vec![];
             for p in &app.cfg.providers {
                 let key = app.secrets.get(&p.api_key_env);
                 let sh: Vec<(String, String)> = p
@@ -517,23 +1075,25 @@ fn cmd_provider(app: &mut App, args: &[String]) -> i32 {
                             .map(|v| (h.clone(), v))
                     })
                     .collect();
-                let v = provider::probe(p, key.as_deref(), &sh, &app.db, deep);
-                println!(
-                    "{} {}",
-                    ui::green(&p.name),
-                    serde_json::to_string_pretty(&v).unwrap_or_default()
-                );
-                if v.get("tool_calling")
-                    .and_then(|t| t.get("status"))
-                    .and_then(|s| s.as_str())
-                    != Some("supported")
-                {
+                let v = {
+                    let _guard = StderrGuard::new();
+                    provider::probe(p, key.as_deref(), &sh, &app.db, deep)
+                };
+                let tc = v["capabilities"]["tool_calling"]["status"]
+                    .as_str()
+                    .or_else(|| v["tool_calling"]["status"].as_str())
+                    .unwrap_or("unknown");
+                if tc != "supported" {
                     all_ok = false;
                 }
+                if has_json(args) {
+                    reports.push(json!({"name": p.name, "model": p.model, "report": v}));
+                } else {
+                    print_provider_test(p, &v);
+                }
             }
-            if app.cfg.providers.is_empty() {
-                println!("Belum ada provider.");
-                return 2;
+            if has_json(args) {
+                print_json(&Value::Array(reports));
             }
             if all_ok {
                 0
@@ -630,84 +1190,277 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
 fn gateway_pid_path(paths: &Paths) -> std::path::PathBuf {
     paths.home.join("gateway.pid")
 }
+fn gateway_pid(paths: &Paths) -> Option<i32> {
+    std::fs::read_to_string(gateway_pid_path(paths))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 0)
+}
+/// Proses benar-benar hidup DAN memang gateway neko (bukan pid daur ulang).
+fn gateway_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        // Bila cmdline terbaca, pastikan ini `neko gateway run`.
+        if let Ok(cmd) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
+            if !cmd.is_empty() {
+                let text = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                return text.contains("gateway");
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
 fn gateway_running(paths: &Paths) -> bool {
-    if let Ok(s) = std::fs::read_to_string(gateway_pid_path(paths)) {
-        if let Ok(pid) = s.trim().parse::<i32>() {
-            return std::path::Path::new(&format!("/proc/{}", pid)).exists();
+    gateway_pid(paths).map(gateway_alive).unwrap_or(false)
+}
+fn dashboard_token_ok(app: &App) -> bool {
+    app.secrets
+        .get(&app.cfg.dashboard.token_env)
+        .map(|t| t.len() >= 12)
+        .unwrap_or(false)
+}
+fn print_gateway_where(app: &App) {
+    if let Some(url) = app.cfg.dashboard_url() {
+        if dashboard_token_ok(app) {
+            println!("Dashboard: {}", ui::cyan(&url));
+        } else {
+            println!(
+                "{}",
+                ui::amber(
+                    "Dashboard aktif tapi token belum diatur (min. 12 karakter di secrets.toml) — dashboard tidak dimulai."
+                )
+            );
         }
     }
-    false
+    if app.cfg.telegram.enabled {
+        println!("Telegram: aktif");
+    }
+}
+
+fn cmd_gateway_start(app: &mut App) -> i32 {
+    if gateway_running(&app.paths) {
+        println!(
+            "{} Gateway sudah jalan (pid {}, mode {}).",
+            ui::green("●"),
+            gateway_pid(&app.paths).unwrap_or(0),
+            app.cfg.gateway_mode_label()
+        );
+        print_gateway_where(app);
+        return 0;
+    }
+    // Pid file basi (proses mati) dibersihkan supaya tidak menipu status.
+    let _ = std::fs::remove_file(gateway_pid_path(&app.paths));
+    let _ = std::fs::remove_file(app.paths.home.join("gateway.sock"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| "neko".into());
+    let mut child = match std::process::Command::new(exe)
+        .arg("gateway")
+        .arg("run")
+        .env("NEKO_HOME", &app.paths.home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            LogRecord::new(
+                "error",
+                "gateway",
+                "GATEWAY_START_FAILED",
+                "gagal memulai gateway",
+            )
+            .cause(e.to_string())
+            .emit();
+            eprintln!("Gagal memulai gateway: {}", e);
+            return 3;
+        }
+    };
+    let pid = child.id() as i32;
+    // Verifikasi benar-benar hidup: socket menjawab, atau proses bertahan
+    // melewati masa tenggang awal dengan pid file yang cocok. Proses yang
+    // langsung mati = gagal, bukan "jalan".
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let grace = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                LogRecord::new(
+                    "error",
+                    "gateway",
+                    "GATEWAY_START_DIED",
+                    format!("gateway langsung mati (exit {:?})", status.code()),
+                )
+                .hint("periksa `neko logs --errors --component gateway`")
+                .emit();
+                if gateway_pid(&app.paths) == Some(pid) {
+                    let _ = std::fs::remove_file(gateway_pid_path(&app.paths));
+                }
+                eprintln!(
+                    "{}",
+                    ui::error_box(
+                        "GATEWAY_START_DIED",
+                        &log::current_trace(),
+                        None,
+                        "Gateway langsung mati saat start. Periksa `neko logs --errors --component gateway`."
+                    )
+                );
+                return 3;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                LogRecord::new(
+                    "error",
+                    "gateway",
+                    "GATEWAY_START_FAILED",
+                    "gagal memeriksa proses gateway",
+                )
+                .cause(e.to_string())
+                .emit();
+                return 3;
+            }
+        }
+        if gateway_socket_req(app, &json!({"op": "status"})).is_some() {
+            break;
+        }
+        if std::time::Instant::now() > grace
+            && gateway_alive(pid)
+            && gateway_pid(&app.paths) == Some(pid)
+        {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            LogRecord::new(
+                "error",
+                "gateway",
+                "GATEWAY_START_TIMEOUT",
+                "gateway tidak menjawab socket dalam 5 detik",
+            )
+            .hint("periksa `neko logs --errors --component gateway`")
+            .emit();
+            eprintln!(
+                "{}",
+                ui::error_box(
+                    "GATEWAY_START_TIMEOUT",
+                    &log::current_trace(),
+                    None,
+                    "Gateway tidak kunjung hidup. Periksa `neko logs --errors --component gateway`."
+                )
+            );
+            return 3;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    println!(
+        "{} Gateway jalan (pid {}, mode {}).",
+        ui::green("●"),
+        pid,
+        app.cfg.gateway_mode_label()
+    );
+    print_gateway_where(app);
+    0
+}
+
+fn cmd_gateway_stop(app: &mut App) -> i32 {
+    let Some(pid) = gateway_pid(&app.paths).filter(|p| gateway_alive(*p)) else {
+        let _ = std::fs::remove_file(gateway_pid_path(&app.paths));
+        println!("{} Gateway tidak jalan.", ui::gray("○"));
+        return 0;
+    };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while gateway_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if gateway_alive(pid) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while gateway_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let _ = std::fs::remove_file(gateway_pid_path(&app.paths));
+    let _ = std::fs::remove_file(app.paths.home.join("gateway.sock"));
+    if gateway_alive(pid) {
+        eprintln!("Gateway (pid {}) tidak mau berhenti.", pid);
+        return 3;
+    }
+    println!("Gateway dihentikan (pid {}).", pid);
+    0
 }
 
 fn cmd_gateway(app: &mut App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
-        Some("start") => {
-            if gateway_running(&app.paths) {
-                println!("Gateway sudah jalan.");
-                return 0;
-            }
-            let exe = std::env::current_exe().unwrap_or_else(|_| "neko".into());
-            match std::process::Command::new(exe)
-                .arg("gateway")
-                .arg("run")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(child) => {
-                    let _ = std::fs::write(gateway_pid_path(&app.paths), child.id().to_string());
-                    println!(
-                        "Gateway jalan (pid {}, mode {}).",
-                        child.id(),
-                        app.cfg.power.gateway_mode
-                    );
-                    0
-                }
-                Err(e) => {
-                    LogRecord::new(
-                        "error",
-                        "gateway",
-                        "GATEWAY_START_FAILED",
-                        "gagal memulai gateway",
-                    )
-                    .cause(e.to_string())
-                    .emit();
-                    eprintln!("Gagal memulai gateway: {}", e);
-                    3
-                }
-            }
-        }
+        Some("start") => cmd_gateway_start(app),
         Some("run") => run_gateway(app),
-        Some("stop") => {
-            if let Ok(s) = std::fs::read_to_string(gateway_pid_path(&app.paths)) {
-                if let Ok(pid) = s.trim().parse::<i32>() {
-                    let _ = std::process::Command::new("kill")
-                        .arg(pid.to_string())
-                        .status();
-                    println!("Gateway dihentikan (pid {}).", pid);
-                }
-            } else {
-                println!("Gateway tidak jalan.");
-            }
-            let _ = std::fs::remove_file(gateway_pid_path(&app.paths));
-            0
-        }
+        Some("stop") => cmd_gateway_stop(app),
         Some("restart") => {
-            cmd_gateway(app, &["stop".into()]);
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            cmd_gateway(app, &["start".into()])
+            let code = cmd_gateway_stop(app);
+            if code != 0 {
+                return code;
+            }
+            cmd_gateway_start(app)
         }
         Some("status") | None => {
-            println!(
-                "gateway {}  mode {}",
-                if gateway_running(&app.paths) {
-                    ui::green("jalan")
+            let running = gateway_running(&app.paths);
+            list_row(
+                &if running {
+                    ui::green("●")
                 } else {
-                    ui::gray("mati")
+                    ui::gray("○")
                 },
-                app.cfg.power.gateway_mode
+                "Gateway",
+                &format!(
+                    "{} · mode {}{}",
+                    if running { "jalan" } else { "mati" },
+                    app.cfg.gateway_mode_label(),
+                    gateway_pid(&app.paths)
+                        .filter(|_| running)
+                        .map(|pid| format!(" · pid {}", pid))
+                        .unwrap_or_default()
+                ),
             );
+            if let Some(url) = app.cfg.dashboard_url() {
+                if dashboard_token_ok(app) {
+                    list_row("•", "Dashboard", &url);
+                } else {
+                    list_row("•", "Dashboard", "aktif, token belum diatur — belum jalan");
+                }
+            } else {
+                list_row("•", "Dashboard", "mati (aktifkan: /settings dashboard on)");
+            }
+            list_row(
+                "•",
+                "Telegram",
+                &if app.cfg.telegram.enabled {
+                    match crate::telegram::gateway_state(&app.db).as_deref() {
+                        Some("running") => "aktif, polling jalan".to_string(),
+                        Some(st) if st.starts_with("stopped") => {
+                            "aktif, polling berhenti".to_string()
+                        }
+                        Some(st) => format!("aktif, {}", st.replace('_', " ")),
+                        None => "aktif".to_string(),
+                    }
+                } else {
+                    "mati".to_string()
+                },
+            );
+            if !running {
+                println!("  Jalankan dengan `neko gateway start`.");
+            }
             0
         }
         _ => {
@@ -728,6 +1481,8 @@ fn run_gateway(app: &mut App) -> i32 {
         format!("gateway mulai mode {}", app.cfg.power.gateway_mode),
     )
     .emit();
+    println!("Gateway jalan (mode {}).", app.cfg.gateway_mode_label());
+    print_gateway_where(app);
     // dashboard thread
     if app.cfg.features.dashboard && app.cfg.dashboard.enabled {
         let cfg = app.cfg.clone();
@@ -743,12 +1498,14 @@ fn run_gateway(app: &mut App) -> i32 {
     }
     // scheduler thread: cron/heartbeat/queue tick
     {
-        let cfg = app.cfg.clone();
         let paths = Paths {
             home: app.paths.home.clone(),
         };
         let db = app.db.clone();
         std::thread::spawn(move || loop {
+            // Config dimuat ulang tiap tick: perubahan /settings (mis. mode
+            // Hemat) berlaku tanpa restart gateway.
+            let cfg = config::load_config(&paths);
             let secrets = Secrets::load(&paths);
             let _ = scheduler::tick(&cfg, &secrets, &db, &paths);
             let secs = match cfg.power.gateway_mode.as_str() {
@@ -956,22 +1713,47 @@ fn cmd_logs(app: &App, args: &[String]) -> i32 {
         i += 1;
     }
     let mut seen = 0i64;
+    let mut cursor: Option<log::LogCursor> = None;
     loop {
-        let mut f = filter.clone();
-        if follow && seen > 0 {
-            f.since_ms = Some(seen);
-        }
-        let records = log::read_logs(&app.paths.logs(), &f);
-        for r in &records {
-            if follow && r.ts_ms <= seen && seen > 0 {
-                continue;
+        let records = if follow {
+            match &mut cursor {
+                None => {
+                    let recs = log::read_logs(&app.paths.logs(), &filter);
+                    cursor = Some(log::LogCursor::at_end(&app.paths.logs()));
+                    recs
+                }
+                Some(c) => log::read_logs_after(&app.paths.logs(), &filter, c),
             }
+        } else {
+            log::read_logs(&app.paths.logs(), &filter)
+        };
+        let mut printed = 0usize;
+        for r in &records {
             if json_out {
                 println!("{}", serde_json::to_string(r).unwrap_or_default());
             } else {
-                println!("{}", log::render_colored(r));
+                println!("{}", human_log_line(app, r));
+                if let Some(h) = &r.hint {
+                    if !h.is_empty() && h != "-" {
+                        println!(
+                            "{}",
+                            ui::wrap(&format!("→ {}", h), ui::term_width(), "    ")
+                        );
+                    }
+                }
             }
+            printed += 1;
             seen = seen.max(r.ts_ms);
+        }
+        if printed == 0 && !follow && !json_out {
+            empty_state(
+                if filter.errors_only {
+                    "Tidak ada error tercatat. Bagus."
+                } else {
+                    "Belum ada log yang cocok."
+                },
+                "Log lengkap ada di folder logs; coba longgarkan filter.",
+            );
         }
         if !follow {
             break;
@@ -981,39 +1763,70 @@ fn cmd_logs(app: &App, args: &[String]) -> i32 {
     0
 }
 
-fn cmd_tasks(app: &App) -> i32 {
-    let conn = app.db.lock().unwrap();
-    let mut stmt = match conn.prepare(
-        "SELECT id,status,goal,tokens_in,tokens_out FROM tasks ORDER BY created_ms DESC LIMIT 30",
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            LogRecord::new("error", "cli", "TASKS_READ_FAILED", "gagal membaca tugas")
-                .cause(e.to_string())
-                .emit();
-            return 3;
-        }
+fn cmd_tasks(app: &App, args: &[String]) -> i32 {
+    let rows: Vec<(String, String, String, i64, i64, i64)> = {
+        let conn = app.db.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id,status,goal,tokens_in,tokens_out,created_ms FROM tasks ORDER BY created_ms DESC LIMIT 30",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                LogRecord::new("error", "cli", "TASKS_READ_FAILED", "gagal membaca tugas")
+                    .cause(e.to_string())
+                    .emit();
+                return 3;
+            }
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        }) {
+            Ok(it) => it.flatten().collect(),
+            Err(_) => vec![],
+        };
+        rows
     };
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-        ))
-    });
-    if let Ok(rows) = rows {
-        for row in rows.flatten() {
-            println!(
-                "{}  {:22} {}  ({}+{} token)",
-                row.0,
-                row.1,
-                util::truncate(&row.2, 50),
-                row.3,
-                row.4
-            );
-        }
+    if has_json(args) {
+        print_json(&Value::Array(
+            rows.iter()
+                .map(|r| {
+                    json!({"id": r.0, "status": r.1, "goal": r.2,
+                           "tokens_in": r.3, "tokens_out": r.4, "created_ms": r.5})
+                })
+                .collect(),
+        ));
+        return 0;
+    }
+    if rows.is_empty() {
+        empty_state(
+            "Belum ada tugas.",
+            "Jalankan tugas dengan `neko run \"…\"` atau chat.",
+        );
+    }
+    for row in &rows {
+        let icon = match row.1.as_str() {
+            "completed" => ui::green("✓"),
+            "failed" => ui::red("✗"),
+            "paused" => ui::amber("○"),
+            _ => ui::cyan("●"),
+        };
+        list_row(
+            &icon,
+            &clip(&row.2, 70),
+            &format!(
+                "{} · {} · {} token · {}",
+                status_label(&row.1),
+                app.cfg.fmt_local(row.5),
+                row.3 + row.4,
+                row.0
+            ),
+        );
     }
     0
 }
@@ -1021,8 +1834,38 @@ fn cmd_tasks(app: &App) -> i32 {
 fn cmd_cron(app: &App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("list") | None => {
-            for j in scheduler::list_cron(&app.db) {
-                println!("{}", j);
+            let jobs = scheduler::list_cron(&app.db);
+            if has_json(args) {
+                print_json(&Value::Array(jobs));
+                return 0;
+            }
+            if jobs.is_empty() {
+                empty_state(
+                    "Belum ada jadwal cron.",
+                    "Tambah: `neko cron add pagi \"daily 08:00\" -- ringkas hari ini`",
+                );
+            }
+            for j in &jobs {
+                let next = j["next_run_ms"].as_i64();
+                list_row(
+                    &if j["enabled"].as_bool().unwrap_or(false) {
+                        ui::green("●")
+                    } else {
+                        ui::gray("○")
+                    },
+                    &format!(
+                        "{} · {}",
+                        j["name"].as_str().unwrap_or(""),
+                        j["schedule"].as_str().unwrap_or("")
+                    ),
+                    &format!(
+                        "{} · berikutnya {} · {}",
+                        status_label(j["status"].as_str().unwrap_or("")),
+                        next.map(|n| app.cfg.fmt_local(n))
+                            .unwrap_or_else(|| "-".into()),
+                        clip(j["payload"]["goal"].as_str().unwrap_or(""), 60)
+                    ),
+                );
             }
             0
         }
@@ -1041,16 +1884,29 @@ fn cmd_cron(app: &App, args: &[String]) -> i32 {
             } else {
                 String::new()
             };
-            match scheduler::add_cron(
+            match scheduler::add_cron_tz(
                 &app.db,
                 &args[1],
                 &schedule,
                 "task",
                 &json!({"goal": goal}),
                 "coalesce",
+                app.cfg.timezone_offset_ms(),
             ) {
                 Ok(id) => {
-                    println!("Cron ditambah: {}", id);
+                    println!(
+                        "{} Jadwal '{}' ditambah ({})",
+                        ui::green("✓"),
+                        args[1],
+                        schedule
+                    );
+                    println!("  id {}", ui::gray(&id));
+                    if !gateway_running(&app.paths) {
+                        println!(
+                            "{}",
+                            ui::amber("Gateway mati — jadwal jalan setelah `neko gateway start`.")
+                        );
+                    }
                     0
                 }
                 Err(e) => {
@@ -1086,13 +1942,26 @@ fn cmd_cron(app: &App, args: &[String]) -> i32 {
 fn cmd_skills(app: &App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("list") | None => {
-            for s in skills::discover(&app.paths, &app.db) {
-                println!(
-                    "{}  v{}  {}  {}",
-                    ui::green(s["name"].as_str().unwrap_or("")),
-                    s["version"],
-                    s["status"].as_str().unwrap_or(""),
-                    ui::gray(s["description"].as_str().unwrap_or(""))
+            let found = skills::discover(&app.paths, &app.db);
+            if has_json(args) {
+                print_json(&Value::Array(found));
+                return 0;
+            }
+            if found.is_empty() {
+                empty_state(
+                    "Belum ada skill.",
+                    "Skill dibuat lewat learning otomatis atau folder skills.",
+                );
+            }
+            for s in &found {
+                list_row(
+                    "•",
+                    &format!("{} v{}", s["name"].as_str().unwrap_or(""), s["version"]),
+                    &format!(
+                        "{} · {}",
+                        status_label(s["status"].as_str().unwrap_or("")),
+                        clip(s["description"].as_str().unwrap_or(""), 80)
+                    ),
                 );
             }
             0
@@ -1114,9 +1983,20 @@ fn cmd_skills(app: &App, args: &[String]) -> i32 {
             }
         },
         Some("test") => {
-            let v = learning::run_eval(&app.cfg, &app.secrets, &app.db, &app.paths, "regression");
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-            0
+            let v = {
+                let _guard = StderrGuard::new();
+                learning::run_eval(&app.cfg, &app.secrets, &app.db, &app.paths, "regression")
+            };
+            if has_json(args) {
+                print_json(&v);
+            } else {
+                print_eval("Tes skills (regresi)", &v);
+            }
+            if v["ok"].as_bool().unwrap_or(false) {
+                0
+            } else {
+                3
+            }
         }
         _ => {
             eprintln!("Pakai: neko skills list|show|test");
@@ -1129,23 +2009,53 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("search") => {
             let q = args[1..].join(" ");
-            for m in memory::search(&app.db, &q, 20) {
-                println!(
-                    "[{}/{}] {}",
-                    m["layer"].as_str().unwrap_or(""),
-                    m["trust"].as_str().unwrap_or(""),
-                    m["content"].as_str().unwrap_or("")
+            if q.trim().is_empty() {
+                eprintln!("Pakai: neko memory search <kata kunci>");
+                return 2;
+            }
+            let found = memory::search(&app.db, &q, 20);
+            if found.is_empty() {
+                empty_state(
+                    &format!("Tidak ada memori cocok dengan \"{}\".", q),
+                    "Coba kata kunci lain, atau lihat `neko memory show`.",
+                );
+            }
+            for m in &found {
+                list_row(
+                    "•",
+                    &clip(m["content"].as_str().unwrap_or(""), 90),
+                    &format!(
+                        "{}/{}",
+                        m["layer"].as_str().unwrap_or(""),
+                        m["trust"].as_str().unwrap_or("")
+                    ),
                 );
             }
             0
         }
         Some("show") | None => {
-            println!("{}", memory::core_blocks(&app.db, &app.paths, &app.cfg));
+            let core = memory::core_blocks(&app.db, &app.paths, &app.cfg);
+            if core.trim().is_empty() {
+                empty_state(
+                    "Memori inti masih kosong.",
+                    "Isi SOUL.md / USER.md / MEMORY.md di folder data, atau chat saja — learning mencatat otomatis.",
+                );
+            } else {
+                println!("{}", core);
+            }
             0
         }
         Some("forget") => {
             let q = args[1..].join(" ");
-            println!("{} memori ditombstone.", memory::forget(&app.db, &q));
+            let n = memory::forget(&app.db, &q);
+            if n == 0 {
+                empty_state(
+                    &format!("Tidak ada memori cocok dengan \"{}\" untuk dilupakan.", q),
+                    "",
+                );
+            } else {
+                println!("{} {} memori dilupakan.", ui::green("✓"), n);
+            }
             0
         }
         _ => {
@@ -1155,30 +2065,121 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
     }
 }
 
+#[allow(clippy::blocks_in_conditions)]
 fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("list") | None => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&mcp::list_servers(&app.cfg, &app.db))
-                    .unwrap_or_default()
-            );
+            let v = mcp::list_servers(&app.cfg, &app.db);
+            if has_json(args) {
+                print_json(&v);
+                return 0;
+            }
+            let servers = v["servers"].as_array().cloned().unwrap_or_default();
+            if servers.is_empty() {
+                empty_state(
+                    "Belum ada server MCP.",
+                    "Tambah: `neko mcp add <nama> <command…>` atau `--url <url>`.",
+                );
+            }
+            for srv in &servers {
+                let frozen = srv["frozen"].as_bool().unwrap_or(false);
+                list_row(
+                    &if frozen {
+                        ui::red("✗")
+                    } else if srv["enabled"].as_bool().unwrap_or(false) {
+                        ui::green("●")
+                    } else {
+                        ui::gray("○")
+                    },
+                    &format!(
+                        "{} · {}",
+                        srv["name"].as_str().unwrap_or(""),
+                        srv["transport"].as_str().unwrap_or("")
+                    ),
+                    &format!(
+                        "{}{} · tool disetujui {}/{}",
+                        if frozen {
+                            "DIBEKUKAN (definisi berubah) · "
+                        } else {
+                            ""
+                        },
+                        clip(
+                            srv["url"]
+                                .as_str()
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_else(|| srv["command"].as_str().unwrap_or("")),
+                            50
+                        ),
+                        srv["tools_approved"],
+                        srv["tools_discovered"]
+                    ),
+                );
+            }
             0
         }
         Some("test") => match args.get(1) {
-            Some(name) => match mcp::discover(&app.cfg, &app.secrets, &app.db, name) {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    0
+            Some(name) => {
+                let discovered = {
+                    let _guard = StderrGuard::new();
+                    mcp::discover(&app.cfg, &app.secrets, &app.db, name)
+                };
+                match discovered {
+                    Ok(v) => {
+                        if has_json(args) {
+                            print_json(&v);
+                            return 0;
+                        }
+                        if v["frozen"].as_bool().unwrap_or(false) {
+                            println!(
+                                "{} Server '{}' DIBEKUKAN: {}",
+                                ui::red("✗"),
+                                name,
+                                v["message"].as_str().unwrap_or("definisi tool berubah")
+                            );
+                            println!("  Tinjau perubahan, lalu perbarui pinned_tools_hash untuk mencairkan.");
+                            return 3;
+                        }
+                        let tools = v["tools"].as_array().cloned().unwrap_or_default();
+                        println!(
+                            "{} Server '{}' jalan — {} tool ditemukan",
+                            ui::green("✓"),
+                            name,
+                            tools.len()
+                        );
+                        if tools.is_empty() {
+                            empty_state("  Server tidak menawarkan tool apa pun.", "");
+                        }
+                        for t in &tools {
+                            let approved = t["approved"].as_bool().unwrap_or(false);
+                            list_row(
+                                &if approved {
+                                    ui::green("✓")
+                                } else {
+                                    ui::gray("○")
+                                },
+                                t["name"].as_str().unwrap_or(""),
+                                &format!(
+                                    "{} · {}",
+                                    if approved {
+                                        "disetujui"
+                                    } else {
+                                        "belum disetujui"
+                                    },
+                                    clip(t["description"].as_str().unwrap_or(""), 70)
+                                ),
+                            );
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "{}",
+                            ui::error_box("MCP_DISCOVER_FAILED", &log::current_trace(), None, &e)
+                        );
+                        3
+                    }
                 }
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        ui::error_box("MCP_DISCOVER_FAILED", &log::current_trace(), None, &e)
-                    );
-                    3
-                }
-            },
+            }
             None => {
                 eprintln!("Pakai: neko mcp test <server>");
                 2
@@ -1251,6 +2252,7 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
     }
 }
 
+#[allow(clippy::blocks_in_conditions)]
 fn cmd_backup(app: &App, args: &[String]) -> i32 {
     let mut out: Option<std::path::PathBuf> = None;
     let mut include_secrets = false;
@@ -1271,17 +2273,49 @@ fn cmd_backup(app: &App, args: &[String]) -> i32 {
         }
         i += 1;
     }
-    match backup::backup(
-        &app.cfg,
-        &app.secrets,
-        &app.db,
-        &app.paths,
-        out.as_deref(),
-        include_secrets,
-        passphrase.as_deref(),
-    ) {
+    let res = {
+        let _guard = StderrGuard::new();
+        backup::backup(
+            &app.cfg,
+            &app.secrets,
+            &app.db,
+            &app.paths,
+            out.as_deref(),
+            include_secrets,
+            passphrase.as_deref(),
+        )
+    };
+    match res {
         Ok(v) => {
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            if has_json(args) {
+                print_json(&v);
+                return 0;
+            }
+            let files = v["manifest"]["files"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            println!("{} Backup selesai", ui::green("✓"));
+            list_row("•", "File", v["path"].as_str().unwrap_or(""));
+            list_row(
+                "•",
+                "Ukuran",
+                &format!(
+                    "{} · {} file{} {}",
+                    human_bytes(v["size"].as_u64().unwrap_or(0)),
+                    files,
+                    if v["manifest"]["encrypted"].as_bool().unwrap_or(false) {
+                        " · terenkripsi"
+                    } else {
+                        ""
+                    },
+                    if v["manifest"]["include_secrets"].as_bool().unwrap_or(false) {
+                        "· termasuk secrets — simpan aman!"
+                    } else {
+                        "· tanpa secrets"
+                    }
+                ),
+            );
             0
         }
         Err(e) => {
@@ -1293,8 +2327,13 @@ fn cmd_backup(app: &App, args: &[String]) -> i32 {
         }
     }
 }
+#[allow(clippy::blocks_in_conditions)]
 fn cmd_restore(app: &App, args: &[String]) -> i32 {
-    let file = args.iter().find(|a| !a.starts_with("--"));
+    let file = args
+        .iter()
+        .enumerate()
+        .find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--passphrase"))
+        .map(|(_, a)| a);
     let dry = args.iter().any(|a| a == "--dry-run");
     let passphrase = args
         .iter()
@@ -1302,17 +2341,38 @@ fn cmd_restore(app: &App, args: &[String]) -> i32 {
         .and_then(|i| args.get(i + 1))
         .cloned();
     match file {
-        Some(f) => match backup::restore(
-            &app.cfg,
-            &app.secrets,
-            &app.db,
-            &app.paths,
-            std::path::Path::new(f),
-            dry,
-            passphrase.as_deref(),
-        ) {
+        Some(f) => match {
+            let _guard = StderrGuard::new();
+            backup::restore(
+                &app.cfg,
+                &app.secrets,
+                &app.db,
+                &app.paths,
+                std::path::Path::new(f),
+                dry,
+                passphrase.as_deref(),
+            )
+        } {
             Ok(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                if has_json(args) {
+                    print_json(&v);
+                    return 0;
+                }
+                if dry {
+                    println!(
+                        "{} Dry-run lulus: {} file terverifikasi, tidak ada yang diubah.",
+                        ui::green("✓"),
+                        v["files_verified"]
+                    );
+                    println!("  Restore sungguhan: `neko restore {}`", f);
+                } else {
+                    println!(
+                        "{} Restore selesai: {} file terverifikasi dan dipulihkan.",
+                        ui::green("✓"),
+                        v["files_verified"]
+                    );
+                    println!("  Restart gateway agar state baru dipakai: `neko gateway restart`");
+                }
                 0
             }
             Err(e) => {
@@ -1369,66 +2429,128 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
     choice
 }
 
+/// State tampilan satu turn: spinner, stream markdown, teks yang sudah
+/// tampil sejak tool terakhir. Dimiliki bersama callback; spinner berhenti
+/// di semua jalur — diambil+distop eksplisit di finish/approval, dan Drop
+/// ui::Spinner menutup jalur panic/unwind saat state ini ikut ter-drop.
+struct TurnState {
+    spinner: Option<ui::Spinner>,
+    md: ui::MarkdownStream,
+    streamed: String,
+    json_mode: bool,
+}
+impl TurnState {
+    fn stop_spinner(&mut self) {
+        if let Some(sp) = self.spinner.take() {
+            let _ = sp.stop();
+        }
+    }
+    fn start_spinner(&mut self, label: &str) {
+        if !self.json_mode && std::io::stdout().is_terminal() && self.spinner.is_none() {
+            self.spinner = Some(ui::Spinner::start(label));
+        }
+    }
+    /// Cetak sisa baris terakhir stream (tanpa newline penutup) — tidak hilang.
+    fn flush_tail(&mut self) {
+        let tail = self.md.finish();
+        if !tail.is_empty() {
+            print!("{}", tail);
+            let _ = std::io::stdout().flush();
+        }
+    }
+    /// Akhir turn sukses/error/interupsi: spinner mati, ekor stream tercetak,
+    /// jawaban final hanya dicetak bila belum tampil (tidak dobel).
+    fn finish(&mut self, out: &agent::TaskOutcome) {
+        self.stop_spinner();
+        if self.json_mode {
+            return;
+        }
+        self.flush_tail();
+        if out.status != "completed" {
+            return;
+        }
+        let shown = self.streamed.trim_end();
+        let full = out.text.trim_end();
+        if full.is_empty() {
+            if shown.is_empty() {
+                println!("{}", ui::gray("(tidak ada jawaban)"));
+            }
+        } else if shown.is_empty() {
+            // Provider non-streaming: jawaban belum tampil sama sekali.
+            println!("{}", ui::render_markdown(full));
+        } else if full.len() > shown.len() && full.starts_with(shown) {
+            // Stream terpotong di tengah: cetak kekurangannya saja.
+            let rest = full[shown.len()..].trim_start_matches('\n');
+            if !rest.is_empty() {
+                println!("{}", ui::render_markdown(rest));
+            }
+        }
+        // Selain itu jawaban sudah tampil penuh lewat stream: jangan dobel.
+    }
+}
+
 fn make_callbacks(
-    app_cfg: &Config,
     app_paths: &Paths,
     yes: bool,
     json_mode: bool,
-) -> agent::AgentCallbacks {
+) -> (
+    agent::AgentCallbacks,
+    std::rc::Rc<std::cell::RefCell<TurnState>>,
+) {
     use std::cell::RefCell;
     use std::collections::HashSet;
     use std::rc::Rc;
-    let spinner: Rc<RefCell<Option<ui::Spinner>>> = Rc::new(RefCell::new(None));
-    let md: Rc<RefCell<ui::MarkdownStream>> = Rc::new(RefCell::new(ui::MarkdownStream::new()));
+    let state = Rc::new(RefCell::new(TurnState {
+        spinner: None,
+        md: ui::MarkdownStream::new(),
+        streamed: String::new(),
+        json_mode,
+    }));
+    state.borrow_mut().start_spinner("berpikir");
+    let st1 = state.clone();
+    let st2 = state.clone();
+    let st3 = state.clone();
     let tool_start: Rc<RefCell<Option<std::time::Instant>>> = Rc::new(RefCell::new(None));
-    if !json_mode && std::io::stdout().is_terminal() {
-        *spinner.borrow_mut() = Some(ui::Spinner::start("berpikir"));
-    }
-    let sp1 = spinner.clone();
-    let md1 = md.clone();
-    let sp2 = spinner.clone();
-    let md2 = md.clone();
     let ts = tool_start.clone();
     let always: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
-    let cfg_clone = app_cfg.clone();
     let paths_home = app_paths.home.clone();
-    agent::AgentCallbacks {
+    let cb = agent::AgentCallbacks {
         on_delta: Box::new(move |d| {
-            if json_mode {
+            let mut st = st1.borrow_mut();
+            if st.json_mode {
                 return;
             }
-            if let Some(sp) = sp1.borrow_mut().take() {
-                sp.stop();
-            }
-            let out = md1.borrow_mut().push(d);
+            st.stop_spinner();
+            st.streamed.push_str(d);
+            let out = st.md.push(d);
             if !out.is_empty() {
                 print!("{}", out);
                 let _ = std::io::stdout().flush();
             }
         }),
         on_tool: Box::new(move |label, status| {
-            if json_mode {
+            let mut st = st2.borrow_mut();
+            if st.json_mode {
                 return;
             }
-            if let Some(sp) = sp2.borrow_mut().take() {
-                sp.stop();
-            }
-            let tail = md2.borrow_mut().finish();
-            if !tail.is_empty() {
-                print!("{}", tail);
-            }
+            st.stop_spinner();
+            st.flush_tail();
             match status {
                 "running" => {
+                    // Teks sebelum tool bukan jawaban final.
+                    st.streamed.clear();
                     *ts.borrow_mut() = Some(std::time::Instant::now());
                     println!("\n{}", ui::tool_running(label));
                 }
                 "ok" => {
                     let dur = ts.borrow_mut().take().map(|t| t.elapsed());
                     println!("{}", ui::tool_card(true, label, dur));
+                    st.start_spinner("berpikir");
                 }
                 _ => {
                     let dur = ts.borrow_mut().take().map(|t| t.elapsed());
                     println!("{}", ui::tool_card(false, label, dur));
+                    st.start_spinner("berpikir");
                 }
             }
             let _ = std::io::stdout().flush();
@@ -1437,40 +2559,41 @@ fn make_callbacks(
             if yes {
                 return true;
             }
-            let tool = summary
-                .split([' ', ':', '('])
-                .next()
-                .unwrap_or(summary)
-                .to_string();
-            if always.borrow().contains(&tool) {
+            if always.borrow().contains(hash) {
                 return true;
             }
-            match approval_prompt(summary, risk, hash) {
+            // Spinner berhenti + ekor stream tercetak SEBELUM kotak approval,
+            // supaya prompt tidak ditimpa animasi.
+            {
+                let mut st = st3.borrow_mut();
+                st.stop_spinner();
+                st.flush_tail();
+            }
+            let choice = approval_prompt(summary, risk, hash);
+            st3.borrow_mut().start_spinner("melanjutkan");
+            match choice {
                 1 => true,
                 2 => {
-                    always.borrow_mut().insert(tool.clone());
+                    always.borrow_mut().insert(hash.to_string());
                     let paths = Paths {
                         home: paths_home.clone(),
                     };
-                    let mut cfg = config::load_config(&paths);
-                    if !cfg.permissions.allow.iter().any(|a| a == &tool) {
-                        cfg.permissions.allow.push(tool);
-                    }
-                    let _ = cfg_clone;
-                    if let Err(e) = config::save_config(&paths, &cfg) {
-                        eprintln!("gagal menyimpan izin selamanya: {}", e);
+                    match store::open(&paths.db()) {
+                        Ok(db) => crate::agent::record_always_approval(&db, hash),
+                        Err(e) => eprintln!("gagal menyimpan izin selamanya: {}", e),
                     }
                     true
                 }
                 _ => false,
             }
         }),
-    }
+    };
+    (cb, state)
 }
 
 fn cmd_run(app: &mut App, args: &[String]) -> i32 {
     ensure_gateway(app);
-    let json_mode = args.iter().any(|a| a == "--json");
+    let json_mode = has_json(args);
     let yes = args.iter().any(|a| a == "--yes" || a == "-y");
     let mut goal_parts: Vec<String> = vec![];
     for a in args {
@@ -1491,28 +2614,39 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
         eprintln!("Pakai: neko run \"perintah\" [--json] [--yes]");
         return 2;
     }
+    // Interupsi basi dari turn/proses sebelumnya tidak meracuni tugas ini.
+    agent::INTERRUPT.store(false, Ordering::SeqCst);
     let session = store::create_session(&app.db, None, &util::truncate(&goal, 60), "main");
-    let mut cb = make_callbacks(&app.cfg, &app.paths, yes, json_mode);
-    let out = agent::run_task(agent::RunTask {
-        cfg: &app.cfg,
-        secrets: &app.secrets,
-        db: &app.db,
-        paths: &app.paths,
-        session_id: &session,
-        goal: &goal,
-        channel: "cli",
-        telegram_chat_id: 0,
-        cb: &mut cb,
-    });
+    let (mut cb, turn) = make_callbacks(&app.paths, yes, json_mode);
+    let out = {
+        // Log warn/error tidak bocor ke terminal/JSON selama tugas jalan.
+        let _guard = StderrGuard::new();
+        agent::run_task(agent::RunTask {
+            cfg: &app.cfg,
+            secrets: &app.secrets,
+            db: &app.db,
+            paths: &app.paths,
+            session_id: &session,
+            goal: &goal,
+            channel: "cli",
+            telegram_chat_id: 0,
+            cb: &mut cb,
+        })
+    };
+    agent::INTERRUPT.store(false, Ordering::SeqCst);
+    // Spinner mati + jawaban tercetak sekali (stream atau final, bukan dua-duanya).
+    turn.borrow_mut().finish(&out);
+    drop(cb);
+    drop(turn);
     if json_mode {
         println!(
             "{}",
             json!({"task_id": out.task_id, "session_id": session, "status": out.status,
             "text": out.text, "error_code": out.error_code, "trace_id": out.trace_id, "exit_code": out.exit_code})
         );
-    } else if out.status == "completed" {
-        println!("\n{}", ui::render_markdown(&out.text));
-    } else {
+    } else if out.status == "paused" {
+        println!("\n{}", ui::amber(&out.text));
+    } else if out.status != "completed" {
         eprintln!(
             "\n{}",
             ui::error_box(
@@ -1524,6 +2658,140 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
         );
     }
     out.exit_code
+}
+
+/// /settings: tampilkan dan UBAH pengaturan sungguhan (tersimpan ke
+/// config.toml). Contoh: /settings gateway hemat, /settings nama Sari,
+/// /settings dashboard on|off, heartbeat|learning|notifikasi on|off.
+fn cmd_settings(app: &mut App, arg: Option<&str>) {
+    let arg = arg.unwrap_or("").trim();
+    if arg.is_empty() {
+        println!("{}", ui::green("Pengaturan"));
+        list_row("•", "Nama kamu", app.cfg.user_label());
+        list_row("•", "Mode gateway", app.cfg.gateway_mode_label());
+        list_row(
+            "•",
+            "Dashboard",
+            &app.cfg.dashboard_url().unwrap_or_else(|| "mati".into()),
+        );
+        list_row(
+            "•",
+            "Heartbeat",
+            if app.cfg.features.heartbeat {
+                "on"
+            } else {
+                "off"
+            },
+        );
+        list_row(
+            "•",
+            "Learning",
+            if app.cfg.features.learning {
+                "on"
+            } else {
+                "off"
+            },
+        );
+        list_row(
+            "•",
+            "Notifikasi",
+            if app.cfg.notifications.enabled {
+                "on"
+            } else {
+                "off"
+            },
+        );
+        let skipped = app.cfg.skipped_sections();
+        if !skipped.is_empty() {
+            list_row("•", "Belum diatur", &skipped.join(", "));
+        }
+        println!(
+            "{}",
+            ui::gray(
+                "Ubah: /settings gateway hemat|andal|campuran · nama <nama> · dashboard|heartbeat|learning|notifikasi on|off"
+            )
+        );
+        return;
+    }
+    let (key, value) = match arg.split_once(' ') {
+        Some((k, v)) => (k.trim().to_lowercase(), v.trim().to_string()),
+        None => (arg.to_lowercase(), String::new()),
+    };
+    let on_off = |v: &str| -> Option<bool> {
+        match v.to_lowercase().as_str() {
+            "on" | "aktif" | "ya" | "true" | "1" => Some(true),
+            "off" | "mati" | "nonaktif" | "false" | "0" => Some(false),
+            _ => None,
+        }
+    };
+    let mut note = String::new();
+    let changed: Option<String> = match key.as_str() {
+        "gateway" | "mode" => {
+            if app.cfg.set_gateway_mode(&value) {
+                note = "Berlaku untuk tick gateway berikutnya (tanpa restart).".into();
+                Some(format!("Mode gateway: {}", app.cfg.gateway_mode_label()))
+            } else {
+                None
+            }
+        }
+        "nama" | "name" => {
+            if value.is_empty() {
+                None
+            } else {
+                app.cfg.agent.user_name = value.clone();
+                Some(format!("Nama kamu: {}", value))
+            }
+        }
+        "dashboard" => on_off(&value).map(|on| {
+            app.cfg.features.dashboard = on;
+            app.cfg.dashboard.enabled = on;
+            note = if on && !dashboard_token_ok(app) {
+                "Token dashboard belum diatur (min. 12 karakter di secrets.toml) — dashboard belum jalan sampai token diisi, lalu `neko gateway restart`.".into()
+            } else if on {
+                format!(
+                    "URL {} — restart gateway agar dashboard jalan: `neko gateway restart`",
+                    app.cfg.dashboard_url().unwrap_or_default()
+                )
+            } else {
+                "Restart gateway agar dashboard berhenti.".into()
+            };
+            format!("Dashboard: {}", if on { "on" } else { "off" })
+        }),
+        "heartbeat" => on_off(&value).map(|on| {
+            app.cfg.features.heartbeat = on;
+            format!("Heartbeat: {}", if on { "on" } else { "off" })
+        }),
+        "learning" => on_off(&value).map(|on| {
+            app.cfg.features.learning = on;
+            format!("Learning: {}", if on { "on" } else { "off" })
+        }),
+        "notifikasi" | "notify" => on_off(&value).map(|on| {
+            app.cfg.notifications.enabled = on;
+            format!("Notifikasi: {}", if on { "on" } else { "off" })
+        }),
+        _ => None,
+    };
+    match changed {
+        Some(msg) => match config::save_config(&app.paths, &app.cfg) {
+            Ok(()) => {
+                println!("{} {}", ui::green("✓"), msg);
+                if !note.is_empty() {
+                    println!("  {}", ui::gray(&note));
+                }
+            }
+            Err(e) => {
+                // Kembalikan ke config tersimpan supaya tampilan tidak bohong.
+                app.cfg = config::load_config(&app.paths);
+                eprintln!("Gagal menyimpan pengaturan: {}", e);
+            }
+        },
+        None => {
+            println!(
+                "Tidak dikenali: /settings {} — contoh: /settings gateway hemat",
+                arg
+            );
+        }
+    }
 }
 
 fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
@@ -1541,17 +2809,23 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         .map(|p| format!("{}/{}", p.name, p.model))
         .unwrap_or_else(|| "belum diatur — /settings".into());
     let mut session = store::create_session(&app.db, None, "utama", "main");
-    println!(
-        "{}",
-        ui::header(
-            VERSION,
-            &model,
-            &app.cfg.power.gateway_mode,
-            android::battery_percent(),
-            "utama",
-            None
-        )
-    );
+    if narrow() {
+        println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
+        list_row("•", "Model", &model);
+        list_row("•", "Gateway", app.cfg.gateway_mode_label());
+    } else {
+        println!(
+            "{}",
+            ui::header(
+                VERSION,
+                &model,
+                &app.cfg.power.gateway_mode,
+                android::battery_percent(),
+                "utama",
+                None
+            )
+        );
+    }
     println!("{}", ui::footer());
     let mut editor = ui::LineEditor::new();
     let mut last_goal = String::new();
@@ -1586,8 +2860,14 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                     }
                 }
                 "stop" => {
-                    agent::INTERRUPT.store(true, Ordering::SeqCst);
-                    println!("{}", ui::amber("Interupsi diminta."));
+                    if agent::TASK_RUNNING.load(Ordering::SeqCst) {
+                        agent::INTERRUPT.store(true, Ordering::SeqCst);
+                        println!("{}", ui::amber("Interupsi diminta."));
+                    } else {
+                        // Idle: jangan racuni turn berikutnya.
+                        agent::INTERRUPT.store(false, Ordering::SeqCst);
+                        println!("{}", ui::gray("Tidak ada tugas yang jalan."));
+                    }
                 }
                 "retry" => {
                     if last_goal.is_empty() {
@@ -1600,20 +2880,13 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                     cmd_logs(app, &["--errors".into(), "--limit".into(), "10".into()]);
                 }
                 "doctor" => {
-                    let r = doctor::doctor(&app.cfg, &app.secrets, &app.db, &app.paths, false);
+                    let r = {
+                        let _guard = StderrGuard::new();
+                        doctor::doctor(&app.cfg, &app.secrets, &app.db, &app.paths, false)
+                    };
                     print_doctor(&r);
                 }
-                "settings" => {
-                    println!(
-                        "gateway mode: {} (reliable=Andal, battery_saver=Hemat, mixed=Campuran)",
-                        app.cfg.power.gateway_mode
-                    );
-                    println!("dilewati: {}", app.cfg.skipped_sections().join(", "));
-                    println!(
-                        "Ubah lewat `neko setup` atau config.toml: {}",
-                        app.paths.config().display()
-                    );
-                }
+                "settings" => cmd_settings(app, parts.get(1).copied()),
                 "skills" => {
                     cmd_skills(app, &["list".into()]);
                 }
@@ -1635,29 +2908,38 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
             continue;
         }
         last_goal = input.clone();
-        println!("{}", ui::user_msg("Jack", &input));
+        println!("{}", ui::user_msg(app.cfg.user_label(), &input));
         run_chat_turn(app, &session, &input);
     }
 }
 
 fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
     println!("{}", ui::neko_label());
-    let mut cb = make_callbacks(&app.cfg, &app.paths, false, false);
-    let out = agent::run_task(agent::RunTask {
-        cfg: &app.cfg,
-        secrets: &app.secrets,
-        db: &app.db,
-        paths: &app.paths,
-        session_id: session,
-        goal,
-        channel: "cli",
-        telegram_chat_id: 0,
-        cb: &mut cb,
-    });
-    if out.status == "completed" {
-        // text already streamed; ensure final visible if streaming was empty
-        println!();
-    } else {
+    agent::INTERRUPT.store(false, Ordering::SeqCst);
+    let (mut cb, turn) = make_callbacks(&app.paths, false, false);
+    let out = {
+        // Log tidak bocor ke chat selama turn berjalan.
+        let _guard = StderrGuard::new();
+        agent::run_task(agent::RunTask {
+            cfg: &app.cfg,
+            secrets: &app.secrets,
+            db: &app.db,
+            paths: &app.paths,
+            session_id: session,
+            goal,
+            channel: "cli",
+            telegram_chat_id: 0,
+            cb: &mut cb,
+        })
+    };
+    agent::INTERRUPT.store(false, Ordering::SeqCst);
+    // Spinner mati semua jalur; baris terakhir tidak hilang; tidak dobel.
+    turn.borrow_mut().finish(&out);
+    drop(cb);
+    drop(turn);
+    if out.status == "paused" {
+        println!("\n{}", ui::amber(&out.text));
+    } else if out.status != "completed" {
         println!(
             "\n{}",
             ui::error_box(

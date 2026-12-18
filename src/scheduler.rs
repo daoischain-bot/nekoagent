@@ -2,7 +2,10 @@
 //! adaptive heartbeat (battery + quiet hours), offline queue with retry,
 //! retention cleanup, idle consolidation, wake-lock power leases, process
 //! budget, Termux:Boot + job-scheduler watchdog install.
-//! All wall-clock schedules are evaluated in WIB (UTC+7, Asia/Jakarta).
+//! Wall-clock schedules use the configured timezone (default WIB,
+//! Asia/Jakarta); `next_run` keeps the WIB default for old callers.
+//! Daemon notifications (cron failure, learning promotion, update
+//! available, heartbeat anomaly) go through ONE dedup path: `notify`.
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -79,6 +82,11 @@ fn cron_field_matches(field: &str, value: i64, min: i64, max: i64) -> Option<boo
 /// Next run strictly after `from_ms` (except `once`, which returns its epoch).
 /// Formats: "@every 30m" | "daily 08:00" | "once <epoch_s|ms>" | "*/15 8 * * 1-5".
 pub fn next_run(from_ms: i64, schedule: &str) -> Option<i64> {
+    next_run_tz(from_ms, schedule, WIB_OFFSET_MS)
+}
+
+/// Seperti `next_run`, dengan offset zona waktu dari config.
+pub fn next_run_tz(from_ms: i64, schedule: &str, offset_ms: i64) -> Option<i64> {
     let s = schedule.trim();
     if let Some(rest) = s.strip_prefix("@every") {
         let dur = parse_duration_ms(rest)?;
@@ -86,13 +94,13 @@ pub fn next_run(from_ms: i64, schedule: &str) -> Option<i64> {
     }
     if let Some(rest) = s.strip_prefix("daily") {
         let (h, m) = parse_hhmm(rest.trim())?;
-        let local = from_ms + WIB_OFFSET_MS;
+        let local = from_ms + offset_ms;
         let day_start = local.div_euclid(86_400_000) * 86_400_000;
         let mut target_local = day_start + (h * 60 + m) * 60_000;
         if target_local <= local {
             target_local += 86_400_000;
         }
-        return Some(target_local - WIB_OFFSET_MS);
+        return Some(target_local - offset_ms);
     }
     if let Some(rest) = s.strip_prefix("once") {
         let v: i64 = rest.trim().parse().ok()?;
@@ -117,7 +125,7 @@ pub fn next_run(from_ms: i64, schedule: &str) -> Option<i64> {
     let mut t = (from_ms.div_euclid(60_000) + 1) * 60_000; // next whole minute
     let limit = t + 366 * 86_400_000;
     while t <= limit {
-        let local = t + WIB_OFFSET_MS;
+        let local = t + offset_ms;
         let days = local.div_euclid(86_400_000);
         let tod_min = local.rem_euclid(86_400_000) / 60_000;
         let minute = tod_min % 60;
@@ -179,7 +187,7 @@ fn in_quiet_hours(cfg: &Config, now_ms: i64) -> bool {
         Some(v) => v,
         None => return false,
     };
-    let local_min = ((now_ms + WIB_OFFSET_MS).rem_euclid(86_400_000)) / 60_000;
+    let local_min = ((now_ms + cfg.timezone_offset_ms()).rem_euclid(86_400_000)) / 60_000;
     let start = sh * 60 + sm;
     let end = eh * 60 + em;
     if start <= end {
@@ -199,6 +207,28 @@ pub fn add_cron(
     payload: &Value,
     missed_policy: &str,
 ) -> Result<String, String> {
+    add_cron_tz(
+        db,
+        name,
+        schedule,
+        kind,
+        payload,
+        missed_policy,
+        WIB_OFFSET_MS,
+    )
+}
+
+/// Seperti `add_cron`, jadwal dinding dievaluasi di zona waktu config.
+#[allow(clippy::too_many_arguments)]
+pub fn add_cron_tz(
+    db: &Db,
+    name: &str,
+    schedule: &str,
+    kind: &str,
+    payload: &Value,
+    missed_policy: &str,
+    offset_ms: i64,
+) -> Result<String, String> {
     let policy = match missed_policy {
         "skip" | "coalesce" | "run-late" => missed_policy,
         other => {
@@ -209,7 +239,7 @@ pub fn add_cron(
             "coalesce"
         }
     };
-    let next = match next_run(util::now_ms(), schedule) {
+    let next = match next_run_tz(util::now_ms(), schedule, offset_ms) {
         Some(n) => n,
         None => {
             log_err(
@@ -473,6 +503,63 @@ pub fn process_budget_ok(cfg: &Config) -> bool {
     ok
 }
 
+// ---------- notifikasi daemon: satu jalur + dedup ----------
+
+/// Satu-satunya jalur notifikasi daemon. Mengirim ke Telegram (chat pertama
+/// di allowlist) dan/atau notifikasi Android sesuai config, dengan dedup
+/// per `dedup_key` selama `cooldown_ms` (0 = hanya sekali selamanya untuk
+/// kunci itu, mis. per versi update / per ledger promosi).
+/// Sukses rutin TIDAK memanggil ini — hanya kegagalan, promosi learning,
+/// update tersedia, dan anomali heartbeat.
+pub fn notify(
+    cfg: &Config,
+    secrets: &Secrets,
+    db: &Db,
+    title: &str,
+    body: &str,
+    dedup_key: &str,
+    cooldown_ms: i64,
+) -> Value {
+    if !cfg.notifications.enabled {
+        return json!({"sent": false, "reason": "notifikasi nonaktif"});
+    }
+    let now = util::now_ms();
+    let meta_key = format!("notify:{}", &util::sha256_hex(dedup_key.as_bytes())[..24]);
+    if let Some(prev) = crate::store::meta_get(db, &meta_key).and_then(|v| v.parse::<i64>().ok()) {
+        if cooldown_ms <= 0 || now - prev < cooldown_ms {
+            return json!({"sent": false, "reason": "dedup", "last_ms": prev});
+        }
+    }
+    // Catat dulu supaya kegagalan kirim tidak jadi spam tiap tick.
+    crate::store::meta_set(db, &meta_key, &now.to_string());
+    let text = format!("{}\n{}", title, body);
+    let mut telegram_sent = false;
+    let mut android_sent = false;
+    if cfg.notifications.telegram && cfg.telegram.enabled {
+        if let Some(chat_id) = cfg.telegram.allowlist.first() {
+            match crate::telegram::send_message(cfg, secrets, *chat_id, &text) {
+                Ok(_) => telegram_sent = true,
+                Err(e) => log_warn(
+                    "SCHEDULER_NOTIFY_TELEGRAM_FAILED",
+                    format!("notifikasi Telegram gagal: {}", e),
+                ),
+            }
+        }
+    }
+    if cfg.notifications.android {
+        android_sent = crate::android::notify(title, body);
+    }
+    log_info(
+        "SCHEDULER_NOTIFY",
+        format!(
+            "notifikasi '{}' telegram={} android={}",
+            title, telegram_sent, android_sent
+        ),
+    );
+    json!({"sent": telegram_sent || android_sent,
+           "telegram": telegram_sent, "android": android_sent})
+}
+
 // ---------- execution ----------
 
 fn execute_job(
@@ -575,7 +662,21 @@ fn execute_job(
     }
 }
 
-fn heartbeat(cfg: &Config, db: &Db, paths: &Paths, now: i64) -> Value {
+/// Log penundaan heartbeat hanya saat alasan berubah atau tiap 6 jam,
+/// supaya tick berkala tidak membanjiri log dengan baris yang sama.
+fn heartbeat_deferred_log(db: &Db, reason: &str, now: i64, msg: String) {
+    let prev = crate::store::meta_get(db, "heartbeat_deferred").unwrap_or_default();
+    let (prev_reason, prev_ts) = prev
+        .rsplit_once(':')
+        .map(|(r, t)| (r.to_string(), t.parse::<i64>().unwrap_or(0)))
+        .unwrap_or_default();
+    if prev_reason != reason || now - prev_ts > 6 * 3_600_000 {
+        log_info("SCHEDULER_HEARTBEAT_DEFERRED", msg);
+        crate::store::meta_set(db, "heartbeat_deferred", &format!("{}:{}", reason, now));
+    }
+}
+
+fn heartbeat(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, now: i64) -> Value {
     if !cfg.features.heartbeat {
         return json!({"ran": false, "reason": "heartbeat nonaktif"});
     }
@@ -587,9 +688,11 @@ fn heartbeat(cfg: &Config, db: &Db, paths: &Paths, now: i64) -> Value {
         return json!({"ran": false, "reason": "belum waktunya", "next_ms": last + interval_ms});
     }
     if in_quiet_hours(cfg, now) {
-        log_info(
-            "SCHEDULER_HEARTBEAT_QUIET",
-            "heartbeat ditunda: quiet hours",
+        heartbeat_deferred_log(
+            db,
+            "quiet_hours",
+            now,
+            "heartbeat ditunda: jam tenang".into(),
         );
         return json!({"ran": false, "reason": "quiet_hours"});
     }
@@ -597,8 +700,10 @@ fn heartbeat(cfg: &Config, db: &Db, paths: &Paths, now: i64) -> Value {
     let pct = battery["percent"].as_i64().unwrap_or(100);
     let charging = battery["charging"].as_bool().unwrap_or(false);
     if !charging && pct < cfg.power.heartbeat_min_battery as i64 {
-        log_warn(
-            "SCHEDULER_HEARTBEAT_LOW_BATTERY",
+        heartbeat_deferred_log(
+            db,
+            "low_battery",
+            now,
             format!(
                 "heartbeat ditunda: baterai {}% di bawah ambang {}%",
                 pct, cfg.power.heartbeat_min_battery
@@ -606,6 +711,8 @@ fn heartbeat(cfg: &Config, db: &Db, paths: &Paths, now: i64) -> Value {
         );
         return json!({"ran": false, "reason": "low_battery", "battery": battery});
     }
+    // Jalan lagi: reset penanda penundaan.
+    crate::store::meta_set(db, "heartbeat_deferred", "");
     // Deterministic checklist (no model call): unknown intents, due cron,
     // pending queue, integrity, process budget, stale lease.
     let (unknown, due, pending) = {
@@ -654,10 +761,29 @@ fn heartbeat(cfg: &Config, db: &Db, paths: &Paths, now: i64) -> Value {
         ),
         &report,
     );
+    // Sukses rutin senyap: log ringkas saja, tanpa notifikasi. Anomali
+    // (aksi tidak diketahui / database tidak sehat) baru diumumkan, dedup 6 jam.
     log_info(
         "SCHEDULER_HEARTBEAT",
-        format!("heartbeat selesai: {}", report),
+        format!(
+            "heartbeat: unknown={} due={} pending={} baterai={}%",
+            unknown, due, pending, pct
+        ),
     );
+    if unknown > 0 || integrity != "ok" {
+        notify(
+            cfg,
+            secrets,
+            db,
+            "NekoAgent: perlu perhatian",
+            &format!(
+                "{} aksi hasil tidak diketahui; database: {}. Periksa `neko status`.",
+                unknown, integrity
+            ),
+            "heartbeat-anomaly",
+            6 * 3_600_000,
+        );
+    }
     let _ = paths;
     report
 }
@@ -728,13 +854,75 @@ fn retention_cleanup(cfg: &Config, db: &Db, now: i64) -> Value {
     counts
 }
 
+/// Cek update berkala (daemon): hanya memeriksa, tidak memasang. Versi baru
+/// diumumkan sekali per versi lewat jalur notifikasi dedup; sudah terbaru
+/// senyap. Kegagalan jaringan cukup dilog (dicoba lagi interval berikut).
+fn periodic_update_check(
+    cfg: &Config,
+    secrets: &Secrets,
+    db: &Db,
+    paths: &Paths,
+    now: i64,
+) -> Value {
+    if cfg.update.channel_url.is_empty()
+        || cfg.update.pinned_signer_pubkey.is_empty()
+        || cfg.update.check_interval_hours == 0
+    {
+        return json!({"checked": false, "reason": "channel update belum diatur / cek berkala mati"});
+    }
+    let last: i64 = crate::store::meta_get(db, "last_update_check_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let interval_ms = (cfg.update.check_interval_hours as i64) * 3_600_000;
+    if now - last < interval_ms {
+        return json!({"checked": false, "reason": "belum waktunya", "next_ms": last + interval_ms});
+    }
+    // Catat sebelum memeriksa: kegagalan tidak memicu cek ulang tiap tick.
+    crate::store::meta_set(db, "last_update_check_ms", &now.to_string());
+    match crate::backup::update(cfg, secrets, db, paths, &["--check".to_string()]) {
+        Ok(v) => {
+            let status = v["status"].as_str().unwrap_or("");
+            let version = v["version"].as_str().unwrap_or("").to_string();
+            if status == "tersedia" && !version.is_empty() {
+                log_info(
+                    "SCHEDULER_UPDATE_AVAILABLE",
+                    format!("update tersedia: versi {}", version),
+                );
+                notify(
+                    cfg,
+                    secrets,
+                    db,
+                    "NekoAgent: update tersedia",
+                    &format!(
+                        "Versi {} tersedia (sekarang {}). Pasang dengan `neko update`.",
+                        version,
+                        v["current"].as_str().unwrap_or("?")
+                    ),
+                    &format!("update-available:{}", version),
+                    0, // sekali per versi
+                );
+            } else {
+                log_info("SCHEDULER_UPDATE_CHECK", "cek update: sudah versi terbaru");
+            }
+            json!({"checked": true, "status": status, "version": version})
+        }
+        Err(e) => {
+            log_warn(
+                "SCHEDULER_UPDATE_CHECK_FAILED",
+                format!("cek update berkala gagal: {}", util::truncate(&e, 300)),
+            );
+            json!({"checked": true, "error": util::truncate(&e, 300)})
+        }
+    }
+}
+
 /// One scheduler tick: due cron (missed policy), heartbeat, offline queue
 /// retry, retention cleanup, idle consolidation.
 pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
     let now = util::now_ms();
     let mut summary = json!({"ts_ms": now, "cron_ran": [], "cron_skipped": [],
         "queue_ran": [], "heartbeat": null, "retention": null, "consolidation": null,
-        "boot_watchdog": null});
+        "boot_watchdog": null, "update_check": null});
 
     // --- boot watchdog: (re)install at most daily, real installs only ---
     // tick runs in the gateway thread, so this covers gateway start; the
@@ -773,16 +961,19 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
 
             // How many times to run + where next_run lands.
             let (runs, mut next) = if late_ms <= grace_ms {
-                (1usize, next_run(now, &schedule))
+                (
+                    1usize,
+                    next_run_tz(now, &schedule, cfg.timezone_offset_ms()),
+                )
             } else {
                 match policy.as_str() {
-                    "skip" => (0, next_run(now, &schedule)),
+                    "skip" => (0, next_run_tz(now, &schedule, cfg.timezone_offset_ms())),
                     "run-late" => {
                         // Run each missed occurrence, capped at 3.
                         let mut count = 1usize;
                         let mut cursor = scheduled_for;
                         while count < 3 {
-                            match next_run(cursor, &schedule) {
+                            match next_run_tz(cursor, &schedule, cfg.timezone_offset_ms()) {
                                 Some(n) if n <= now => {
                                     count += 1;
                                     cursor = n;
@@ -790,9 +981,9 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                                 _ => break,
                             }
                         }
-                        (count, next_run(now, &schedule))
+                        (count, next_run_tz(now, &schedule, cfg.timezone_offset_ms()))
                     }
-                    _ => (1, next_run(now, &schedule)), // coalesce
+                    _ => (1, next_run_tz(now, &schedule, cfg.timezone_offset_ms())), // coalesce
                 }
             };
             if is_once {
@@ -847,6 +1038,34 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                     log_err("SCHEDULER_CRON_UPDATE_FAILED", "gagal memperbarui status cron", e.to_string());
                 }
             }
+            if runs > 0 && !last_ok {
+                // Kegagalan diumumkan (dedup 1 jam per job); sukses rutin senyap
+                // kecuali payload meminta notify=true.
+                notify(
+                    cfg,
+                    secrets,
+                    db,
+                    "NekoAgent: jadwal gagal",
+                    &format!("Cron '{}' gagal: {}", name, util::truncate(&last_out, 300)),
+                    &format!("cron-failed:{}", id),
+                    3_600_000,
+                );
+            } else if runs > 0
+                && payload
+                    .get("notify")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                notify(
+                    cfg,
+                    secrets,
+                    db,
+                    &format!("NekoAgent: {}", name),
+                    &util::truncate(&last_out, 500),
+                    &format!("cron-done:{}:{}", id, scheduled_for),
+                    0,
+                );
+            }
             if runs > 0 {
                 summary["cron_ran"].as_array_mut().unwrap().push(json!({
                     "id": id, "name": name, "runs": runs, "ok": last_ok,
@@ -855,8 +1074,11 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
         }
     }
 
+    // --- cek update berkala ---
+    summary["update_check"] = periodic_update_check(cfg, secrets, db, paths, now);
+
     // --- heartbeat ---
-    summary["heartbeat"] = heartbeat(cfg, db, paths, now);
+    summary["heartbeat"] = heartbeat(cfg, secrets, db, paths, now);
 
     // --- offline queue retry (exponential-ish backoff via payload marker) ---
     {
@@ -911,15 +1133,38 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                 "UPDATE queue SET attempts=attempts+1, last_error=?1, payload=?2 WHERE id=?3",
                 params![util::truncate(&out, 500), p.to_string(), id],
             );
-            log_warn(
-                "SCHEDULER_QUEUE_RETRY",
-                format!(
-                    "antrean {} gagal (percobaan {}), retry dalam {}ms",
-                    id,
-                    attempts + 1,
-                    backoff_ms
-                ),
-            );
+            if attempts + 1 >= 5 {
+                log_err(
+                    "SCHEDULER_QUEUE_EXHAUSTED",
+                    format!("antrean {} menyerah setelah {} percobaan", id, attempts + 1),
+                    out.clone(),
+                );
+                notify(
+                    cfg,
+                    secrets,
+                    db,
+                    "NekoAgent: tugas antrean gagal",
+                    &format!(
+                        "Antrean {} ({}) gagal {}x: {}",
+                        id,
+                        kind,
+                        attempts + 1,
+                        util::truncate(&out, 300)
+                    ),
+                    &format!("queue-exhausted:{}", id),
+                    0,
+                );
+            } else {
+                log_info(
+                    "SCHEDULER_QUEUE_RETRY",
+                    format!(
+                        "antrean {} gagal (percobaan {}), retry dalam {}ms",
+                        id,
+                        attempts + 1,
+                        backoff_ms
+                    ),
+                );
+            }
         }
         summary["queue_ran"]
             .as_array_mut()
@@ -1096,6 +1341,57 @@ mod tests {
         assert!(remove_cron(&db, &id));
         assert!(list_cron(&db).is_empty());
         assert!(add_cron(&db, "x", "jadwal-ngawur", "consolidate", &json!({}), "skip").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn notify_dedup_satu_jalur() {
+        let dir = std::env::temp_dir().join(format!("neko-sched-test-{}", util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(&dir.join("state.sqlite")).unwrap();
+        let mut cfg = Config::default();
+        cfg.notifications.android = false; // jangan panggil Termux:API di tes
+        cfg.notifications.telegram = false;
+        let secrets = Secrets::default();
+        let first = notify(&cfg, &secrets, &db, "judul", "isi", "kunci-1", 3_600_000);
+        assert_eq!(first["sent"], false); // tidak ada kanal, tapi tercatat
+        let second = notify(&cfg, &secrets, &db, "judul", "isi", "kunci-1", 3_600_000);
+        assert_eq!(second["reason"], "dedup");
+        // kunci lain tidak ikut terdedup; cooldown 0 = sekali selamanya
+        let third = notify(
+            &cfg,
+            &secrets,
+            &db,
+            "judul",
+            "isi",
+            "update-available:9.9.9",
+            0,
+        );
+        assert_ne!(third["reason"], "dedup");
+        let fourth = notify(
+            &cfg,
+            &secrets,
+            &db,
+            "judul",
+            "isi",
+            "update-available:9.9.9",
+            0,
+        );
+        assert_eq!(fourth["reason"], "dedup");
+        // notifikasi mati = senyap total
+        cfg.notifications.enabled = false;
+        let off = notify(&cfg, &secrets, &db, "j", "i", "kunci-2", 0);
+        assert_eq!(off["sent"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn update_check_belum_diatur_senyap() {
+        let dir = std::env::temp_dir().join(format!("neko-sched-test-{}", util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { home: dir.clone() };
+        let db = crate::store::open(&dir.join("state.sqlite")).unwrap();
+        let cfg = Config::default(); // channel kosong
+        let v = periodic_update_check(&cfg, &Secrets::default(), &db, &paths, util::now_ms());
+        assert_eq!(v["checked"], false);
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]

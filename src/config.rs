@@ -20,6 +20,7 @@ pub struct Config {
     pub memory: MemoryCfg,
     pub learning: LearningCfg,
     pub dashboard: DashboardCfg,
+    pub notifications: NotificationsCfg,
     pub update: UpdateCfg,
     pub logging: LoggingCfg,
     pub retention: RetentionCfg,
@@ -41,6 +42,8 @@ pub struct SetupCfg {
 #[serde(default)]
 pub struct AgentCfg {
     pub display_name: String,
+    /// Nama pengguna untuk sapaan/label chat; kosong = "Kamu".
+    pub user_name: String,
     pub persona: String,
     pub language: String,
     pub timezone: String,
@@ -56,6 +59,7 @@ impl Default for AgentCfg {
     fn default() -> Self {
         AgentCfg {
             display_name: "NekoAgent".into(),
+            user_name: "".into(),
             persona: "".into(),
             language: "id".into(),
             timezone: "Asia/Jakarta".into(),
@@ -373,6 +377,25 @@ impl Default for DashboardCfg {
     }
 }
 
+/// Notifikasi daemon (cron gagal, promosi learning, update tersedia).
+/// Satu jalur lewat scheduler::notify dengan dedup; sukses rutin senyap.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsCfg {
+    pub enabled: bool,
+    pub telegram: bool,
+    pub android: bool,
+}
+impl Default for NotificationsCfg {
+    fn default() -> Self {
+        NotificationsCfg {
+            enabled: true,
+            telegram: true,
+            android: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateCfg {
@@ -380,6 +403,8 @@ pub struct UpdateCfg {
     pub pinned_signer_pubkey: String,
     pub auto_update: bool,
     pub allow_downgrade: bool,
+    /// Interval cek update berkala oleh daemon (jam); 0 = mati.
+    pub check_interval_hours: u64,
 }
 impl Default for UpdateCfg {
     fn default() -> Self {
@@ -388,6 +413,7 @@ impl Default for UpdateCfg {
             pinned_signer_pubkey: "".into(),
             auto_update: false,
             allow_downgrade: false,
+            check_interval_hours: 24,
         }
     }
 }
@@ -705,6 +731,81 @@ impl Secrets {
     }
 }
 
+pub fn gateway_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "reliable" => "Andal",
+        "battery_saver" => "Hemat",
+        _ => "Campuran",
+    }
+}
+
+pub fn timezone_offset_ms(tz: &str) -> i64 {
+    let t = tz.trim();
+    let hours: i64 = match t {
+        "Asia/Jakarta" | "Asia/Pontianak" | "WIB" => 7,
+        "Asia/Makassar" | "Asia/Balikpapan" | "WITA" => 8,
+        "Asia/Jayapura" | "WIT" => 9,
+        "UTC" | "Etc/UTC" | "GMT" => 0,
+        _ => {
+            // "UTC+7", "UTC-05:30", "+07:00", "-5"
+            let rest = t
+                .strip_prefix("UTC")
+                .or_else(|| t.strip_prefix("GMT"))
+                .unwrap_or(t);
+            let (sign, rest) = if let Some(r) = rest.strip_prefix('-') {
+                (-1i64, r)
+            } else {
+                (1i64, rest.strip_prefix('+').unwrap_or(rest))
+            };
+            let (h, m) = match rest.split_once(':') {
+                Some((h, m)) => (h.parse::<i64>().unwrap_or(7), m.parse::<i64>().unwrap_or(0)),
+                None => (rest.parse::<i64>().unwrap_or(7), 0),
+            };
+            return sign * (h * 3_600_000 + m * 60_000);
+        }
+    };
+    hours * 3_600_000
+}
+
+pub fn timezone_abbr(tz: &str) -> &'static str {
+    match tz.trim() {
+        "Asia/Makassar" | "Asia/Balikpapan" | "WITA" => "WITA",
+        "Asia/Jayapura" | "WIT" => "WIT",
+        "UTC" | "Etc/UTC" | "GMT" => "UTC",
+        _ => "WIB",
+    }
+}
+
+const BULAN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+];
+
+pub fn fmt_local(ms: i64, offset_ms: i64, abbr: &str) -> String {
+    let local = ms + offset_ms;
+    let days = local.div_euclid(86_400_000);
+    let tod = local.rem_euclid(86_400_000);
+    // civil_from_days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as usize;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{} {} {} {:02}.{:02} {}",
+        d,
+        BULAN[(m - 1).min(11)],
+        year,
+        tod / 3_600_000,
+        (tod % 3_600_000) / 60_000,
+        abbr
+    )
+}
+
 impl Config {
     pub fn provider_for_role(&self, role: &str) -> Option<&ProviderCfg> {
         self.providers
@@ -732,6 +833,56 @@ impl Config {
             "degradasi"
         }
     }
+    /// Label pengguna di chat: nama dari config, atau "Kamu".
+    pub fn user_label(&self) -> &str {
+        let n = self.agent.user_name.trim();
+        if n.is_empty() {
+            "Kamu"
+        } else {
+            n
+        }
+    }
+    /// Nama manusiawi mode gateway: Andal / Hemat / Campuran.
+    pub fn gateway_mode_label(&self) -> &'static str {
+        gateway_mode_label(&self.power.gateway_mode)
+    }
+    /// Terima nama manusiawi maupun teknis. true bila dikenali & diubah.
+    pub fn set_gateway_mode(&mut self, input: &str) -> bool {
+        let mode = match input.trim().to_lowercase().as_str() {
+            "andal" | "reliable" => "reliable",
+            "hemat" | "battery_saver" | "battery-saver" | "saver" => "battery_saver",
+            "campuran" | "mixed" => "mixed",
+            _ => return false,
+        };
+        self.power.gateway_mode = mode.into();
+        true
+    }
+    /// URL dashboard lokal bila fitur+dashboard aktif.
+    pub fn dashboard_url(&self) -> Option<String> {
+        if self.features.dashboard && self.dashboard.enabled {
+            Some(format!("http://127.0.0.1:{}", self.dashboard.port))
+        } else {
+            None
+        }
+    }
+    /// Offset zona waktu config terhadap UTC (ms). Zona Indonesia dan
+    /// bentuk "UTC+7" / "+07:00" dikenali; selain itu WIB (default config).
+    pub fn timezone_offset_ms(&self) -> i64 {
+        timezone_offset_ms(&self.agent.timezone)
+    }
+    /// Waktu lokal manusiawi, mis. "18 Des 2026 17.34 WIB".
+    pub fn fmt_local(&self, ms: i64) -> String {
+        fmt_local(
+            ms,
+            self.timezone_offset_ms(),
+            timezone_abbr(&self.agent.timezone),
+        )
+    }
+    /// Jam lokal saja, mis. "17.34".
+    pub fn fmt_local_time(&self, ms: i64) -> String {
+        let tod = (ms + self.timezone_offset_ms()).rem_euclid(86_400_000);
+        format!("{:02}.{:02}", tod / 3_600_000, (tod % 3_600_000) / 60_000)
+    }
     pub fn skipped_sections(&self) -> Vec<String> {
         let mut v = vec![];
         if self.provider_for_role("brain").is_none() {
@@ -753,5 +904,46 @@ impl Config {
             v.push("learning".into());
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn user_label_dan_mode_gateway() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.user_label(), "Kamu");
+        cfg.agent.user_name = "  Sari ".into();
+        assert_eq!(cfg.user_label(), "Sari");
+        assert!(cfg.set_gateway_mode("hemat"));
+        assert_eq!(cfg.power.gateway_mode, "battery_saver");
+        assert_eq!(cfg.gateway_mode_label(), "Hemat");
+        assert!(cfg.set_gateway_mode("Andal"));
+        assert_eq!(cfg.gateway_mode_label(), "Andal");
+        assert!(!cfg.set_gateway_mode("ngawur"));
+        assert_eq!(cfg.power.gateway_mode, "reliable");
+    }
+    #[test]
+    fn jam_lokal_wib() {
+        let cfg = Config::default(); // Asia/Jakarta
+                                     // 2026-12-18T10:34:00Z = 17.34 WIB
+        let ms = 1_797_590_040_000i64;
+        assert_eq!(cfg.fmt_local_time(ms), "17.34");
+        assert!(cfg.fmt_local(ms).ends_with("WIB"), "{}", cfg.fmt_local(ms));
+        assert_eq!(timezone_offset_ms("Asia/Jayapura"), 9 * 3_600_000);
+        assert_eq!(timezone_offset_ms("UTC+8"), 8 * 3_600_000);
+        assert_eq!(timezone_offset_ms("+07:30"), 7 * 3_600_000 + 30 * 60_000);
+    }
+    #[test]
+    fn dashboard_url_hanya_bila_aktif() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.dashboard_url(), None);
+        cfg.features.dashboard = true;
+        cfg.dashboard.enabled = true;
+        assert_eq!(
+            cfg.dashboard_url().as_deref(),
+            Some("http://127.0.0.1:18789")
+        );
     }
 }

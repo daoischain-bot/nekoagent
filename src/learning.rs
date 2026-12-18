@@ -447,6 +447,7 @@ pub fn run_eval(cfg: &Config, secrets: &Secrets, db: &Db, _paths: &Paths, suite:
     let total = cases.len();
     let result = json!({
         "suite": suite, "total": total, "passed": passed, "failed": total - passed,
+        "ok": passed == total,
         "pass_rate": if total > 0 { passed as f64 / total as f64 } else { 0.0 },
         "pass_k": k, "pass_k_rate": if total > 0 { pass_k as f64 / total as f64 } else { 0.0 },
         "judge_used": judge_available, "cases": results,
@@ -465,6 +466,47 @@ pub fn run_eval(cfg: &Config, secrets: &Secrets, db: &Db, _paths: &Paths, suite:
     }
     let _ = db;
     result
+}
+
+/// Umumkan promosi/kandidat lewat satu jalur notifikasi daemon (dedup per
+/// jenis+nama+keputusan, jadi create_tool di dalam reflect tidak dobel).
+/// Penolakan dan sukses rutin senyap: cukup ledger + log.
+fn notify_promotion(
+    cfg: &Config,
+    secrets: &Secrets,
+    db: &Db,
+    kind: &str,
+    name: &str,
+    decision: &str,
+    detail: &str,
+) {
+    let (title, body) = match decision {
+        "promoted" => (
+            "NekoAgent: learning dipromosikan",
+            format!("{} '{}' aktif otomatis. {}", kind, name, detail),
+        ),
+        d if d.starts_with("candidate_") => (
+            "NekoAgent: kandidat kode siap",
+            format!(
+                "Kandidat '{}' {} — pemasangan butuh persetujuan eksplisit. {}",
+                name, d, detail
+            ),
+        ),
+        "rollback" => (
+            "NekoAgent: promosi learning gagal",
+            format!("{} '{}' di-rollback: {}", kind, name, detail),
+        ),
+        _ => return,
+    };
+    crate::scheduler::notify(
+        cfg,
+        secrets,
+        db,
+        title,
+        &util::truncate(&body, 500),
+        &format!("learning:{}:{}:{}", kind, name, decision),
+        600_000,
+    );
 }
 
 // ---------- reflection + automatic promotion ----------
@@ -923,6 +965,15 @@ pub fn reflect_and_learn(
         "LEARNING_REFLECT_DONE",
         format!("refleksi {} -> {} ({})", task_id, decision, detail),
     );
+    notify_promotion(
+        cfg,
+        secrets,
+        db,
+        &proposal.kind,
+        &proposal.name,
+        &decision,
+        &detail,
+    );
     json!({"task_id": task_id, "diagnosis": diagnosis, "decision": decision,
         "kind": proposal.kind, "name": proposal.name, "detail": detail,
         "snapshot": snapshot, "eval": eval, "ledger_id": id})
@@ -1105,6 +1156,15 @@ pub fn create_tool(
             log_info(
                 "LEARNING_TOOL_PROMOTED",
                 format!("tool {} dipromosikan otomatis", name),
+            );
+            notify_promotion(
+                cfg,
+                _secrets,
+                db,
+                "tool",
+                &name,
+                "promoted",
+                &format!("tool aktif di {}", dest.display()),
             );
             json!({"name": name, "decision": "promoted", "path": dest.to_string_lossy(),
                 "output": output, "ledger_id": id})

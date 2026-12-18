@@ -30,9 +30,9 @@ pub fn theme_by_name(name: &str) -> Theme {
             accent: (255, 255, 255),
         },
         _ => Theme {
-            primary: (80, 250, 123),
-            secondary: (80, 200, 255),
-            accent: (241, 250, 140),
+            primary: (255, 121, 198),
+            secondary: (53, 199, 216),
+            accent: (80, 250, 123),
         },
     }
 }
@@ -110,30 +110,27 @@ pub fn cyan(s: &str) -> String {
 pub fn gray(s: &str) -> String {
     paint("2", s)
 }
-fn gradient(s: &str, a: (u8, u8, u8), b: (u8, u8, u8)) -> String {
-    if !color_enabled() {
-        return s.to_string();
+pub fn char_width(c: char) -> usize {
+    let u = c as u32;
+    if u == 0 {
+        return 0;
     }
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len().max(1);
-    let mut out = String::new();
-    for (i, ch) in chars.iter().enumerate() {
-        if *ch == ' ' {
-            out.push(' ');
-            continue;
-        }
-        let t = i as f32 / n as f32;
-        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-        out.push_str(&format!(
-            "\x1b[1;38;2;{};{};{}m{}",
-            mix(a.0, b.0),
-            mix(a.1, b.1),
-            mix(a.2, b.2),
-            ch
-        ));
+    if (0x300..=0x36f).contains(&u) || u == 0x200d || u == 0xfe0f {
+        return 0;
     }
-    out.push_str("\x1b[0m");
-    out
+    if (0x1100..=0x115f).contains(&u)
+        || (0x2e80..=0xa4cf).contains(&u)
+        || (0xac00..=0xd7a3).contains(&u)
+        || (0xf900..=0xfaff).contains(&u)
+        || (0xfe30..=0xfe6f).contains(&u)
+        || (0xff00..=0xff60).contains(&u)
+        || (0x1f300..=0x1faff).contains(&u)
+        || (0x20000..=0x3fffd).contains(&u)
+    {
+        2
+    } else {
+        1
+    }
 }
 pub fn visible_len(s: &str) -> usize {
     let mut n = 0;
@@ -149,9 +146,25 @@ pub fn visible_len(s: &str) -> usize {
             esc = true;
             continue;
         }
-        n += 1;
+        n += char_width(c);
     }
     n
+}
+pub fn ellipsize(s: &str, max: usize) -> String {
+    if visible_len(s) <= max {
+        return s.to_string();
+    }
+    if max <= 1 {
+        return "…".into();
+    }
+    let head = (max - 1) / 2;
+    let tail = max - 1 - head;
+    let chars: Vec<char> = s.chars().collect();
+    format!(
+        "{}…{}",
+        chars[..head].iter().collect::<String>(),
+        chars[chars.len() - tail..].iter().collect::<String>()
+    )
 }
 
 pub fn wrap(s: &str, width: usize, indent: &str) -> String {
@@ -191,35 +204,15 @@ pub fn wrap(s: &str, width: usize, indent: &str) -> String {
     lines.join("\n")
 }
 
-const BANNER: &[&str] = &[
-    "███╗   ██╗███████╗██╗  ██╗ ██████╗ ",
-    "████╗  ██║██╔════╝██║ ██╔╝██╔═══██╗",
-    "██╔██╗ ██║█████╗  █████╔╝ ██║   ██║",
-    "██║╚██╗██║██╔══╝  ██╔═██╗ ██║   ██║",
-    "██║ ╚████║███████╗██║  ██╗╚██████╔╝",
-    "╚═╝  ╚═══╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ",
-];
 pub fn banner(version: &str) -> String {
     let t = theme();
-    let w = term_width();
-    let mut out = String::new();
-    if w >= 40 {
-        for line in BANNER {
-            out.push_str(&gradient(line, t.primary, t.secondary));
-            out.push('\n');
-        }
-        out.push_str(&gradient("A G E N T", t.secondary, t.accent));
-    } else {
-        out.push_str(&gradient("NekoAgent", t.primary, t.secondary));
-    }
-    let ver = format!("v{}", version);
-    let pad = w.saturating_sub(visible_len(&ver));
-    out.push('\n');
-    out.push_str(&format!("{}{}", " ".repeat(pad), gray(&ver)));
-    out
-}
-fn pill(label: &str, value: &str) -> String {
-    format!("{} {} {}", gray("│"), gray(label), cyan(value))
+    format!(
+        "{}\n{}  {}\n{}",
+        rgb(t.primary, "NEKO", true),
+        rgb(t.secondary, "AGENT", true),
+        rgb(t.accent, &format!("v{}", version), false),
+        gray(&"─".repeat(term_width().min(72)))
+    )
 }
 pub fn header(
     version: &str,
@@ -245,104 +238,157 @@ pub fn header_tokens(
         "battery_saver" => "Hemat",
         _ => "Campuran",
     };
-    let mut pills = format!(
-        "{}{}{}",
-        pill("model", model),
-        pill("gateway", mode_id),
-        pill("sesi", session)
-    );
+    let short = model.rsplit('/').next().unwrap_or(model);
+    let w = term_width();
+    let mut parts = vec![
+        ellipsize(short, w.saturating_sub(24).max(8)),
+        mode_id.to_string(),
+    ];
     if let Some(b) = battery {
-        pills.push_str(&pill("baterai", &format!("{}%", b)));
+        parts.push(format!("{}%", b));
     }
-    if let Some(tk) = tokens {
-        pills.push_str(&pill("token", &tk.to_string()));
+    if w >= 56 {
+        parts.push(session.to_string());
     }
-    if let Some(t) = task {
-        pills.push_str(&pill("task", t));
+    if w >= 64 {
+        if let Some(tk) = tokens {
+            parts.push(format!("{} token", tk));
+        }
     }
-    format!(
-        "{}\n{}\n{}",
-        banner(version),
-        pills,
-        gray(&"─".repeat(term_width().min(72)))
-    )
+    if w >= 64 {
+        if let Some(t) = task {
+            parts.push(t.to_string());
+        }
+    }
+    let mut status = parts.join(" · ");
+    if visible_len(&status) > w {
+        status = ellipsize(&status, w);
+    }
+    format!("{}\n{}", banner(version), gray(&status))
 }
-pub fn user_msg(name: &str, text: &str) -> String {
+pub fn user_msg(_name: &str, text: &str) -> String {
     format!(
-        "\n{} {}\n{}",
-        amber("▸"),
-        amber(name),
-        wrap(text, term_width(), "  ")
+        "\n{} {}",
+        amber("›"),
+        amber(wrap(text, term_width(), "  ").trim_start())
     )
 }
 pub fn neko_label() -> String {
-    format!("\n{} {}", green("◆"), green("Neko"))
+    format!("\n{} ", paint("1", "●"))
 }
 pub fn tool_card(ok: bool, label: &str, dur: Option<Duration>) -> String {
     let d = dur
-        .map(|x| format!("  {}", gray(&format!("{:.1}s", x.as_secs_f32()))))
+        .map(|x| format!("  {:.1}s", x.as_secs_f32()))
         .unwrap_or_default();
+    let clean = crate::log::redact(label);
+    let max = term_width().saturating_sub(8 + d.len()).max(10);
+    let shown = ellipsize(clean.lines().next().unwrap_or(""), max);
     if ok {
-        format!("  {} {}{}", green("✓"), gray(label), d)
+        format!(
+            "  {} {} {}{}",
+            gray("└"),
+            green("✓"),
+            green(&shown),
+            gray(&d)
+        )
     } else {
-        format!("  {} {}{}", red("✗"), gray(label), d)
+        format!("  {} {} {}{}", gray("└"), red("✗"), red(&shown), gray(&d))
     }
 }
 pub fn tool_running(label: &str) -> String {
-    format!("  {} {}", cyan("◐"), cyan(label))
+    format!(
+        "  {} {} {}",
+        gray("└"),
+        cyan("◐"),
+        cyan(&ellipsize(
+            &crate::log::redact(label),
+            term_width().saturating_sub(8).max(10)
+        ))
+    )
+}
+pub fn notify_ok(msg: &str, action: Option<&str>) -> String {
+    notify("✓", msg, action, green)
+}
+pub fn notify_warn(msg: &str, action: Option<&str>) -> String {
+    notify("⚠", msg, action, amber)
+}
+pub fn notify_err(msg: &str, action: Option<&str>) -> String {
+    notify("✗", msg, action, red)
+}
+pub fn notify_skip(msg: &str, action: Option<&str>) -> String {
+    notify("○", msg, action, gray)
+}
+fn notify(icon: &str, msg: &str, action: Option<&str>, color: fn(&str) -> String) -> String {
+    let mut out = color(&format!(
+        "{} {}",
+        icon,
+        ellipsize(msg, term_width().saturating_sub(2).max(10))
+    ));
+    if let Some(a) = action {
+        out.push_str(&format!("\n{}", cyan(&format!("→ {}", a))));
+    }
+    out
 }
 fn boxed(title: &str, body: &[String], color: fn(&str) -> String) -> String {
-    let w = term_width().min(72);
+    let w = term_width().clamp(20, 72);
     let inner = w.saturating_sub(4);
-    let mut out = format!("{}\n", color(&format!("╭{}╮", "─".repeat(w - 2))));
-    out.push_str(&format!("{} {} {}\n", color("│"), color(title), color("│")));
-    for line in body {
-        for wl in wrap(line, inner, "").lines() {
-            let pad = inner.saturating_sub(visible_len(wl));
+    let mut out = String::new();
+    for (i, tl) in wrap(title, inner, "").lines().enumerate() {
+        if i == 0 {
             out.push_str(&format!(
-                "{} {}{}{}\n",
-                color("│"),
-                wl,
-                " ".repeat(pad),
-                color("│")
+                "{}\n",
+                color(&format!(
+                    "╭─ {} {}",
+                    tl,
+                    "─".repeat(inner.saturating_sub(visible_len(tl) + 1))
+                ))
             ));
+        } else {
+            out.push_str(&format!("{} {}\n", color("│"), color(tl)));
         }
     }
-    out.push_str(&color(&format!("╰{}╯", "─".repeat(w - 2))));
+    for line in body {
+        for wl in wrap(line, inner, "").lines() {
+            out.push_str(&format!("{} {}\n", color("│"), wl));
+        }
+    }
+    out.push_str(&color(&format!("╰{}", "─".repeat(w - 1))));
     out
 }
 pub fn approval_box(action: &str, risk: &str) -> String {
     boxed(
-        "PERLU IZIN",
+        "⚠ Agent mau menjalankan:",
         &[
-            action.to_string(),
+            crate::log::redact(action),
             format!("Risiko: {}", risk),
-            "[1] Izinkan sekali".into(),
-            "[2] Izinkan selamanya untuk perintah ini".into(),
-            "[3] Tolak".into(),
+            "[1] Sekali   [2] Selamanya   [3] Tolak".into(),
         ],
         amber,
     )
 }
-pub fn error_box(code: &str, trace: &str, retry: Option<(u32, u32)>, message: &str) -> String {
-    let retry_s = retry
-        .map(|(a, b)| format!("  retry {}/{}", a, b))
-        .unwrap_or_default();
-    boxed(
-        &format!("ERROR  {}", code),
-        &[
-            message.to_string(),
-            format!("trace {}{}", trace, retry_s),
-            "Detail: neko logs --errors".into(),
-        ],
-        red,
+pub fn error_box(_code: &str, _trace: &str, _retry: Option<(u32, u32)>, message: &str) -> String {
+    let clean = crate::log::redact(message);
+    let first = clean.lines().next().unwrap_or("Terjadi error.");
+    let hint = if first.to_lowercase().contains("rate limit") {
+        "Tunggu sebentar, atau /model"
+    } else {
+        "Detail: neko logs --errors"
+    };
+    format!(
+        "{}\n{}",
+        boxed(&format!("✗ {}", first), &[], red),
+        cyan(&format!("→ {}", hint))
     )
 }
 pub fn prompt() -> String {
-    format!("\n{} {} ", green("neko"), cyan("❯"))
+    format!("{} {} ", green("neko"), green("›"))
 }
 pub fn footer() -> String {
-    gray("/model  /status  /logs  /doctor  /exit   ↑ riwayat  Tab lengkapi")
+    if term_width() < 44 {
+        gray("/model  /status  /exit")
+    } else {
+        gray("/model  /status  /logs  /exit")
+    }
 }
 
 // ---------- markdown ----------
@@ -453,6 +499,11 @@ impl MarkdownStream {
         format!("{}\n", self.render_line(&line))
     }
     fn render_line(&mut self, line: &str) -> String {
+        let clean: String = line
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        let line = clean.as_str();
         let t = line.trim_start();
         if t.starts_with("```") {
             self.in_code = !self.in_code;
@@ -484,7 +535,7 @@ impl MarkdownStream {
         if t.starts_with('+') || t.starts_with('-') && t.len() > 1 && t.as_bytes()[1] == b' ' {
             return render_diff(line);
         }
-        inline_md(line)
+        wrap(&inline_md(line), term_width(), "")
     }
 }
 pub fn render_markdown(text: &str) -> String {
@@ -534,11 +585,19 @@ impl Spinner {
         }
     }
     pub fn stop(mut self) -> Duration {
+        self.shutdown();
+        self.start.elapsed()
+    }
+    fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        self.start.elapsed()
+    }
+}
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -594,11 +653,42 @@ impl Default for LineEditor {
 }
 impl LineEditor {
     pub fn new() -> Self {
-        LineEditor {
-            history: Vec::new(),
+        let mut history = Vec::new();
+        if let Some(path) = history_path() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                history = text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| l.to_string())
+                    .collect();
+                if history.len() > 500 {
+                    history.drain(..history.len() - 500);
+                }
+            }
+        }
+        LineEditor { history }
+    }
+    fn save_history(&self) {
+        if let Some(path) = history_path() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let text = self
+                .history
+                .iter()
+                .rev()
+                .take(500)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = std::fs::write(&path, text + "\n");
+            crate::util::set_mode(&path, 0o600);
         }
     }
     pub fn read_line(&mut self, prompt_str: &str) -> Option<String> {
+        // Prompt tidak boleh mengandung newline: baris kosong dicetak sekali.
+        let prompt_str = prompt_str.trim_start_matches('\n');
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             print!("{}", prompt_str);
             let _ = std::io::stdout().flush();
@@ -609,25 +699,217 @@ impl LineEditor {
                 Err(_) => None,
             };
         }
+        println!();
         self.read_raw(prompt_str)
     }
     fn read_raw(&mut self, prompt_str: &str) -> Option<String> {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Termios {
-            c_iflag: u32,
-            c_oflag: u32,
-            c_cflag: u32,
-            c_lflag: u32,
-            c_line: u8,
-            c_cc: [u8; 32],
-            c_ispeed: u32,
-            c_ospeed: u32,
+        let Some(_guard) = RawGuard::enter() else {
+            print!("{}", prompt_str);
+            let _ = std::io::stdout().flush();
+            let mut s = String::new();
+            return match std::io::stdin().read_line(&mut s) {
+                Ok(0) => None,
+                Ok(_) => Some(s.trim().to_string()),
+                Err(_) => None,
+            };
+        };
+        print!("\x1b[?2004h");
+        let mut buf: Vec<char> = Vec::new();
+        let mut cursor = 0usize;
+        let mut hist_idx: Option<usize> = None;
+        let mut saved = String::new();
+        let mut prev_rows = 1usize;
+        let redraw = |buf: &[char], cursor: usize, prev_rows: &mut usize| {
+            let w = term_width().max(10);
+            let text: String = buf.iter().collect();
+            let total = visible_len(prompt_str) + visible_len(&text);
+            let rows = (total / w) + 1;
+            print!("\r");
+            if *prev_rows > 1 {
+                print!("\x1b[{}A", *prev_rows - 1);
+            }
+            print!("\x1b[J{}{}", prompt_str, text);
+            // posisi kursor
+            let cur = visible_len(prompt_str)
+                + buf[..cursor].iter().map(|c| char_width(*c)).sum::<usize>();
+            let cur_row = cur / w;
+            let cur_col = cur % w;
+            let end_row = total / w;
+            if end_row > cur_row {
+                print!("\x1b[{}A", end_row - cur_row);
+            }
+            print!("\r");
+            if cur_col > 0 {
+                print!("\x1b[{}C", cur_col);
+            }
+            let _ = std::io::stdout().flush();
+            *prev_rows = rows;
+        };
+        redraw(&buf, cursor, &mut prev_rows);
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut paste = false;
+        let result = loop {
+            let Some(ev) = read_key(&mut lock) else {
+                break None;
+            };
+            match ev {
+                Key::Enter if !paste => {
+                    print!("\r\n");
+                    break Some(buf.iter().collect::<String>());
+                }
+                Key::Enter => {
+                    buf.insert(cursor, '\n');
+                    cursor += 1;
+                }
+                Key::CtrlC => {
+                    print!("^C\r\n");
+                    break Some(String::new());
+                }
+                Key::CtrlD => {
+                    if buf.is_empty() {
+                        print!("\r\n");
+                        break None;
+                    } else if cursor < buf.len() {
+                        buf.remove(cursor);
+                    }
+                }
+                Key::Backspace => {
+                    if cursor > 0 {
+                        cursor -= 1;
+                        buf.remove(cursor);
+                    }
+                }
+                Key::Delete => {
+                    if cursor < buf.len() {
+                        buf.remove(cursor);
+                    }
+                }
+                Key::Left => cursor = cursor.saturating_sub(1),
+                Key::Right => cursor = (cursor + 1).min(buf.len()),
+                Key::Home => cursor = 0,
+                Key::End => cursor = buf.len(),
+                Key::CtrlA => cursor = 0,
+                Key::CtrlE => cursor = buf.len(),
+                Key::CtrlU => {
+                    buf.drain(..cursor);
+                    cursor = 0;
+                }
+                Key::CtrlK => {
+                    buf.truncate(cursor);
+                }
+                Key::CtrlW => {
+                    while cursor > 0 && buf[cursor - 1] == ' ' {
+                        cursor -= 1;
+                        buf.remove(cursor);
+                    }
+                    while cursor > 0 && buf[cursor - 1] != ' ' {
+                        cursor -= 1;
+                        buf.remove(cursor);
+                    }
+                }
+                Key::Up => {
+                    if !self.history.is_empty() {
+                        let idx = match hist_idx {
+                            None => {
+                                saved = buf.iter().collect();
+                                self.history.len() - 1
+                            }
+                            Some(0) => 0,
+                            Some(i) => i - 1,
+                        };
+                        hist_idx = Some(idx);
+                        buf = self.history[idx].chars().collect();
+                        cursor = buf.len();
+                    }
+                }
+                Key::Down => {
+                    if let Some(i) = hist_idx {
+                        if i + 1 < self.history.len() {
+                            hist_idx = Some(i + 1);
+                            buf = self.history[i + 1].chars().collect();
+                        } else {
+                            hist_idx = None;
+                            buf = saved.chars().collect();
+                        }
+                        cursor = buf.len();
+                    }
+                }
+                Key::Tab => {
+                    let cur: String = buf.iter().collect();
+                    if let Some(c) = complete_slash(&cur) {
+                        buf = c.chars().collect();
+                        cursor = buf.len();
+                    } else if cur.starts_with('/') {
+                        let opts: Vec<&&str> = SLASH_COMMANDS
+                            .iter()
+                            .filter(|c| c.starts_with(&cur))
+                            .collect();
+                        if !opts.is_empty() {
+                            print!(
+                                "\r\n{}\r\n",
+                                opts.iter().map(|c| **c).collect::<Vec<_>>().join("  ")
+                            );
+                            prev_rows = 1;
+                        }
+                    }
+                }
+                Key::PasteStart => paste = true,
+                Key::PasteEnd => paste = false,
+                Key::Char(c) => {
+                    buf.insert(cursor, c);
+                    cursor += 1;
+                    if !paste {
+                        hist_idx = None;
+                    }
+                }
+                Key::Unknown => {}
+            }
+            redraw(&buf, cursor, &mut prev_rows);
+        };
+        print!("\x1b[?2004l");
+        let _ = std::io::stdout().flush();
+        if let Some(ref s) = result {
+            let t = s.trim();
+            if !t.is_empty() && self.history.last().map(|h| h.as_str()) != Some(t) {
+                self.history.push(t.to_string());
+                self.save_history();
+            }
         }
-        extern "C" {
-            fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
-            fn tcsetattr(fd: i32, act: i32, t: *const Termios) -> i32;
+        result
+    }
+}
+fn history_path() -> Option<std::path::PathBuf> {
+    if let Ok(h) = std::env::var("NEKO_HOME") {
+        if !h.is_empty() {
+            return Some(std::path::PathBuf::from(h).join("history"));
         }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::PathBuf::from(h).join(".nekoagent/history"))
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 32],
+    c_ispeed: u32,
+    c_ospeed: u32,
+}
+extern "C" {
+    fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
+    fn tcsetattr(fd: i32, act: i32, t: *const Termios) -> i32;
+}
+pub struct RawGuard {
+    orig: Termios,
+}
+impl RawGuard {
+    pub fn enter() -> Option<RawGuard> {
         let mut orig = Termios {
             c_iflag: 0,
             c_oflag: 0,
@@ -639,145 +921,266 @@ impl LineEditor {
             c_ospeed: 0,
         };
         if unsafe { tcgetattr(0, &mut orig) } != 0 {
-            print!("{}", prompt_str);
-            let _ = std::io::stdout().flush();
-            let mut s = String::new();
-            return match std::io::stdin().read_line(&mut s) {
-                Ok(0) => None,
-                Ok(_) => Some(s.trim().to_string()),
-                Err(_) => None,
-            };
+            return None;
         }
         let mut raw = orig;
-        raw.c_lflag &= !(0x0002 | 0x0008); // ICANON | ECHO
-        raw.c_cc[6] = 1; // VMIN
-        raw.c_cc[5] = 0; // VTIME
+        raw.c_lflag &= !(0x0002 | 0x0008);
+        raw.c_cc[6] = 1;
+        raw.c_cc[5] = 0;
         unsafe { tcsetattr(0, 0, &raw) };
-        let mut buf = String::new();
-        let mut hist_idx: Option<usize> = None;
-        let mut saved = String::new();
-        let redraw = |buf: &str| {
-            print!("\r\x1b[K{}{}", prompt_str, buf);
-            let _ = std::io::stdout().flush();
-        };
-        redraw(&buf);
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
-        let mut byte = [0u8; 1];
-        let result = loop {
-            match lock.read(&mut byte) {
-                Ok(0) | Err(_) => break None,
-                Ok(_) => {}
+        Some(RawGuard { orig })
+    }
+}
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        unsafe { tcsetattr(0, 0, &self.orig) };
+    }
+}
+#[derive(PartialEq)]
+enum Key {
+    Enter,
+    CtrlC,
+    CtrlD,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Tab,
+    CtrlA,
+    CtrlE,
+    CtrlU,
+    CtrlK,
+    CtrlW,
+    PasteStart,
+    PasteEnd,
+    Char(char),
+    Unknown,
+}
+fn read_key(lock: &mut impl Read) -> Option<Key> {
+    let mut b = [0u8; 1];
+    match lock.read(&mut b) {
+        Ok(0) | Err(_) => return None,
+        Ok(_) => {}
+    }
+    Some(match b[0] {
+        b'\n' | b'\r' => Key::Enter,
+        3 => Key::CtrlC,
+        4 => Key::CtrlD,
+        1 => Key::CtrlA,
+        5 => Key::CtrlE,
+        21 => Key::CtrlU,
+        11 => Key::CtrlK,
+        23 => Key::CtrlW,
+        127 | 8 => Key::Backspace,
+        b'\t' => Key::Tab,
+        27 => {
+            let mut seq = [0u8; 1];
+            if lock.read(&mut seq).is_err() {
+                return Some(Key::Unknown);
             }
-            match byte[0] {
-                b'\n' | b'\r' => {
-                    print!("\r\n");
-                    break Some(buf.clone());
-                }
-                3 => {
-                    print!("^C\r\n");
-                    break Some(String::new());
-                } // Ctrl-C: batalkan baris
-                4 => {
-                    if buf.is_empty() {
-                        print!("\r\n");
-                        break None;
-                    }
-                } // Ctrl-D
-                127 | 8 => {
-                    buf.pop();
-                    redraw(&buf);
-                }
-                b'\t' => {
-                    if let Some(c) = complete_slash(&buf) {
-                        buf = c;
-                        redraw(&buf);
-                    } else if buf.starts_with('/') {
-                        let opts: Vec<&&str> = SLASH_COMMANDS
-                            .iter()
-                            .filter(|c| c.starts_with(&buf))
-                            .collect();
-                        if !opts.is_empty() {
-                            print!(
-                                "\r\n{}\r\n",
-                                opts.iter().map(|c| **c).collect::<Vec<_>>().join("  ")
-                            );
-                            redraw(&buf);
-                        }
-                    }
-                }
-                27 => {
-                    let mut seq = [0u8; 2];
-                    if lock.read(&mut seq).is_ok() && seq[0] == b'[' {
-                        match seq[1] {
-                            b'A' => {
-                                // atas
-                                if !self.history.is_empty() {
-                                    let idx = match hist_idx {
-                                        None => {
-                                            saved = buf.clone();
-                                            self.history.len() - 1
-                                        }
-                                        Some(0) => 0,
-                                        Some(i) => i - 1,
-                                    };
-                                    hist_idx = Some(idx);
-                                    buf = self.history[idx].clone();
-                                    redraw(&buf);
-                                }
-                            }
-                            b'B' => {
-                                // bawah
-                                if let Some(i) = hist_idx {
-                                    if i + 1 < self.history.len() {
-                                        hist_idx = Some(i + 1);
-                                        buf = self.history[i + 1].clone();
-                                    } else {
-                                        hist_idx = None;
-                                        buf = saved.clone();
-                                    }
-                                    redraw(&buf);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                b if b >= 0x20 => {
-                    // UTF-8: baca byte lanjutan sesuai leading byte
-                    let mut bytes = vec![b];
-                    let need = if b >= 0xF0 {
-                        3
-                    } else if b >= 0xE0 {
-                        2
-                    } else if b >= 0xC0 {
-                        1
-                    } else {
-                        0
-                    };
-                    for _ in 0..need {
-                        let mut cb = [0u8; 1];
-                        if lock.read(&mut cb).is_ok() {
-                            bytes.push(cb[0]);
-                        }
-                    }
-                    if let Ok(s) = std::str::from_utf8(&bytes) {
-                        buf.push_str(s);
-                    }
-                    hist_idx = None;
-                    redraw(&buf);
-                }
-                _ => {}
+            if seq[0] == b'O' {
+                let mut c = [0u8; 1];
+                let _ = lock.read(&mut c);
+                return Some(match c[0] {
+                    b'H' => Key::Home,
+                    b'F' => Key::End,
+                    b'A' => Key::Up,
+                    b'B' => Key::Down,
+                    b'C' => Key::Right,
+                    b'D' => Key::Left,
+                    _ => Key::Unknown,
+                });
             }
-        };
-        unsafe { tcsetattr(0, 0, &orig) };
-        if let Some(ref s) = result {
-            let t = s.trim();
-            if !t.is_empty() && self.history.last().map(|h| h.as_str()) != Some(t) {
-                self.history.push(t.to_string());
+            if seq[0] != b'[' {
+                return Some(Key::Unknown);
+            }
+            let mut params = String::new();
+            loop {
+                let mut c = [0u8; 1];
+                if lock.read(&mut c).is_err() {
+                    break;
+                }
+                if (0x40..=0x7e).contains(&c[0]) {
+                    return Some(match (params.as_str(), c[0]) {
+                        ("200", b'~') => Key::PasteStart,
+                        ("201", b'~') => Key::PasteEnd,
+                        ("3", b'~') => Key::Delete,
+                        ("1", b'~') | ("7", b'~') => Key::Home,
+                        ("4", b'~') | ("8", b'~') => Key::End,
+                        (_, b'A') => Key::Up,
+                        (_, b'B') => Key::Down,
+                        (_, b'C') => Key::Right,
+                        (_, b'D') => Key::Left,
+                        (_, b'H') => Key::Home,
+                        (_, b'F') => Key::End,
+                        _ => Key::Unknown,
+                    });
+                }
+                params.push(c[0] as char);
+                if params.len() > 8 {
+                    break;
+                }
+            }
+            Key::Unknown
+        }
+        b if b >= 0x20 => {
+            let mut bytes = vec![b];
+            let need = if b >= 0xF0 {
+                3
+            } else if b >= 0xE0 {
+                2
+            } else if b >= 0xC0 {
+                1
+            } else {
+                0
+            };
+            for _ in 0..need {
+                let mut cb = [0u8; 1];
+                if lock.read(&mut cb).is_ok() {
+                    bytes.push(cb[0]);
+                }
+            }
+            match std::str::from_utf8(&bytes) {
+                Ok(s) => s.chars().next().map(Key::Char).unwrap_or(Key::Unknown),
+                Err(_) => Key::Unknown,
             }
         }
-        result
+        _ => Key::Unknown,
+    })
+}
+
+/// Pilih model: ketik untuk cari, panah pilih, Enter pakai, Esc batal.
+/// Non-TTY: terima nomor/nama/filter dari satu baris.
+pub fn pick_model(models: &[String], current: &str) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        for (i, m) in models.iter().take(20).enumerate() {
+            println!(
+                "  {}. {}{}",
+                i + 1,
+                m,
+                if m == current { " (aktif)" } else { "" }
+            );
+        }
+        if models.len() > 20 {
+            println!("  … {} model lain, ketik nama/filter", models.len() - 20);
+        }
+        print!("Pilih model utama: ");
+        let _ = std::io::stdout().flush();
+        let mut s = String::new();
+        if std::io::stdin().read_line(&mut s).is_err() {
+            return None;
+        }
+        let v = s.trim();
+        if v.is_empty() {
+            return if current.is_empty() {
+                Some(models[0].clone())
+            } else {
+                Some(current.to_string())
+            };
+        }
+        if let Ok(n) = v.parse::<usize>() {
+            if n >= 1 && n <= models.len() {
+                return Some(models[n - 1].clone());
+            }
+        }
+        if let Some(m) = models.iter().find(|m| m.as_str() == v) {
+            return Some(m.clone());
+        }
+        let hits: Vec<&String> = models
+            .iter()
+            .filter(|m| m.to_lowercase().contains(&v.to_lowercase()))
+            .collect();
+        if hits.len() == 1 {
+            return Some(hits[0].clone());
+        }
+        return Some(v.to_string());
+    }
+    let _guard = RawGuard::enter()?;
+    let mut query = String::new();
+    let mut sel = models.iter().position(|m| m == current).unwrap_or(0);
+    let mut prev_lines = 0usize;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    loop {
+        let hits: Vec<usize> = models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| query.is_empty() || m.to_lowercase().contains(&query.to_lowercase()))
+            .map(|(i, _)| i)
+            .collect();
+        if sel >= hits.len() {
+            sel = hits.len().saturating_sub(1);
+        }
+        let mut out = String::new();
+        if prev_lines > 0 {
+            out.push_str(&format!("\x1b[{}A", prev_lines));
+        }
+        out.push_str("\x1b[J");
+        out.push_str(&format!("{}\r\n", cyan(&format!("Cari: {}", query))));
+        let start = sel.saturating_sub(3);
+        for (row, &mi) in hits.iter().enumerate().skip(start).take(8) {
+            let m = &models[mi];
+            let mark = if row == sel { ">" } else { " " };
+            let aktif = if m == current { "  aktif" } else { "" };
+            let line = format!(
+                "{} {}  tool ✓{}",
+                mark,
+                ellipsize(m, term_width().saturating_sub(16).max(10)),
+                aktif
+            );
+            out.push_str(&format!(
+                "{}\r\n",
+                if row == sel { green(&line) } else { line }
+            ));
+        }
+        if hits.is_empty() {
+            out.push_str("  tidak ada model cocok\r\n");
+        }
+        out.push_str(&format!(
+            "{}\r\n",
+            gray(&format!(
+                "{} model · ketik cari · ↑↓ pilih · Enter pakai · Esc batal",
+                models.len()
+            ))
+        ));
+        print!("{}", out);
+        let _ = std::io::stdout().flush();
+        prev_lines = 2 + hits.len().clamp(1, 8);
+        let ev = read_key(&mut lock)?;
+        match ev {
+            Key::Enter => {
+                if let Some(&mi) = hits.get(sel) {
+                    println!();
+                    return Some(models[mi].clone());
+                }
+            }
+            Key::Up => sel = sel.saturating_sub(1),
+            Key::Down => sel = (sel + 1).min(hits.len().saturating_sub(1)),
+            Key::Backspace => {
+                query.pop();
+                sel = 0;
+            }
+            Key::CtrlC => {
+                println!();
+                return None;
+            }
+            Key::Char(c) => {
+                query.push(c);
+                sel = 0;
+            }
+            Key::Unknown => {
+                println!();
+                return None;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -790,6 +1193,7 @@ mod tests {
         assert!(h.contains("model-x"));
         assert!(h.contains("Campuran"));
         assert!(h.contains("v1.1.0"));
+        assert!(h.contains("NEKO"));
     }
     #[test]
     fn markdown_render() {
@@ -813,8 +1217,8 @@ mod tests {
     #[test]
     fn approval_tiga_pilihan() {
         let b = approval_box("rm -rf x", "tinggi");
-        assert!(b.contains("Izinkan sekali"));
-        assert!(b.contains("Izinkan selamanya"));
+        assert!(b.contains("Sekali"));
+        assert!(b.contains("Selamanya"));
         assert!(b.contains("Tolak"));
     }
 }

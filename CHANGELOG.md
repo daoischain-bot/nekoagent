@@ -3,6 +3,26 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.2.0] - 2026-12-18
+
+### Diperbaiki
+
+- TUI sesuai preview: banner NEKO/AGENT, status satu baris prioritas,
+  transkrip gutter titik, tool satu baris dengan durasi, approval
+  sekali/selamanya/tolak, error satu kotak, notifikasi ikon + satu
+  kalimat + satu baris tindakan.
+- `neko setup` hanya 2 langkah: provider (base URL, API key tampil,
+  fetch model, pilih dengan pencarian ketik) dan Telegram (token, user
+  ID, Enter skip). Sisanya default otomatis. Ringkasan maksimal 3 baris.
+- Spinner berhenti di semua jalur, log mentah tidak mencetak ke
+  chat/setup, editor prompt tanpa blank line membengkak, kursor tengah,
+  paste multi-baris, riwayat persisten.
+- Argumen tool teredaksi di CLI/Telegram, izin selamanya per perintah
+  persis, penolakan terminal, error provider tampil satu kali.
+- Doctor rapi satu kali dengan kesimpulan, notifikasi daemon satu jalur
+  dedup, gateway start terverifikasi, JSON hanya dengan `--json`,
+  `/settings` benar-benar mengubah, jam lokal, layar sempit adaptif.
+
 ## [1.1.0] - 2026-12-18
 
 ### Diubah

@@ -3,7 +3,8 @@
 //! (contract probe, browser doctor, backup/restore dry-run, simulasi
 //! kill/resume intent). Setiap cek: name, status
 //! (siap|belum_diatur|tidak_didukung|rusak), dampak, perbaikan.
-//! Semua hasil bukan-siap dilog komponen "doctor".
+//! Hasil rusak dilog error komponen "doctor"; belum-diatur/tidak-didukung
+//! (terutama opsional) cukup info di file log, bukan WARN ke terminal.
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::Path;
@@ -13,6 +14,62 @@ use crate::log::LogRecord;
 use crate::store::Db;
 use crate::{android, util};
 
+/// Cek opsional: belum diatur = fitur nonaktif, bukan kerusakan dan bukan
+/// WARN. Sisanya (config/provider/secrets/db/storage) penting untuk jalan.
+const OPTIONAL_CHECKS: &[&str] = &[
+    "telegram",
+    "telegram_getme",
+    "browser",
+    "browser_deep",
+    "browser_obscura",
+    "browser_chromium",
+    "update",
+    "battery",
+    "wake_lock",
+    "android_termux",
+    "phantom_process",
+    "setup_skipped",
+    "logging",
+    "workspace",
+    "db_fts5",
+];
+
+/// Label manusiawi per cek untuk tampilan CLI (nama teknis tetap di JSON).
+pub fn check_label(name: &str) -> &str {
+    match name {
+        "config" => "Konfigurasi",
+        "secrets_permission" => "Izin file rahasia",
+        "provider" => "Provider AI",
+        "provider_list_models" => "Daftar model provider",
+        "provider_probe" => "Tes chat provider",
+        "provider_contract" => "Kontrak respons provider",
+        "telegram" => "Telegram",
+        "telegram_getme" => "Token bot Telegram",
+        "db_integrity" => "Database",
+        "db_fts5" => "Pencarian teks (FTS5)",
+        "db_wal" => "Mode WAL database",
+        "db_schema" => "Versi skema database",
+        "unknown_intents" => "Aksi hasil tidak diketahui",
+        "storage" => "Folder data",
+        "storage_free" => "Ruang storage",
+        "workspace" => "Workspace",
+        "permission_mode" => "Mode izin",
+        "browser" => "Browser",
+        "browser_deep" | "browser_obscura" | "browser_chromium" => "Binary browser",
+        "setup_skipped" => "Bagian setup dilewati",
+        "update" => "Update terverifikasi",
+        "android_termux" => "Android/Termux",
+        "battery" => "Baterai",
+        "phantom_process" => "Risiko phantom process",
+        "wake_lock" => "Wake-lock",
+        "logging" => "Folder log",
+        "web_fetch" => "Fetch web",
+        "backup_restore_dry_run" => "Backup + restore uji",
+        "kill_resume_simulation" => "Simulasi kill/resume",
+        other => other,
+    }
+}
+
 struct Checks {
     list: Vec<Value>,
 }
@@ -21,6 +78,11 @@ impl Checks {
         Checks { list: vec![] }
     }
     fn add(&mut self, name: &str, status: &str, dampak: &str, perbaikan: &str, detail: Value) {
+        let optional = OPTIONAL_CHECKS.contains(&name);
+        // Detail lengkap masuk log (diredaksi log::emit), bukan banjir WARN
+        // ke terminal: hanya "rusak" yang error; belum-diatur/tidak-didukung
+        // cukup info di file log.
+        let detail_text = crate::util::truncate(&detail.to_string(), 500);
         if status == "rusak" {
             LogRecord::new(
                 "error",
@@ -29,21 +91,36 @@ impl Checks {
                 format!("cek {} rusak: {}", name, dampak),
             )
             .hint(perbaikan)
+            .field("detail", detail_text)
             .emit();
-        } else if status == "belum_diatur" || status == "tidak_didukung" {
+        } else if status != "siap" {
             LogRecord::new(
-                "warn",
+                "info",
                 "doctor",
                 &format!("DOCTOR_{}", name.to_uppercase()),
-                format!("cek {} {}: {}", name, status, dampak),
+                format!(
+                    "cek {} {}{}: {}",
+                    name,
+                    status,
+                    if optional { " (opsional)" } else { "" },
+                    dampak
+                ),
             )
             .hint(perbaikan)
+            .field("detail", detail_text)
             .emit();
         }
-        self.list.push(json!({
-            "name": name, "status": status, "dampak": dampak,
+        let entry = json!({
+            "name": name, "label": check_label(name), "status": status,
+            "opsional": optional, "dampak": dampak,
             "perbaikan": perbaikan, "detail": detail,
-        }));
+        });
+        // Satu baris per cek: hasil terakhir menggantikan yang lama.
+        if let Some(slot) = self.list.iter_mut().find(|x| x["name"] == name) {
+            *slot = entry;
+        } else {
+            self.list.push(entry);
+        }
     }
     fn ok(&mut self, name: &str, dampak: &str, detail: Value) {
         self.add(name, "siap", dampak, "-", detail);
@@ -872,16 +949,35 @@ pub fn doctor_with_active(
     } else {
         "siap"
     };
+    // Kesimpulan manusiawi: opsional yang belum diatur bukan berarti rusak.
+    let penting_belum = c
+        .list
+        .iter()
+        .filter(|x| x["status"] == "belum_diatur" && x["opsional"] != true)
+        .count();
+    let kesimpulan = if count("rusak") > 0 {
+        format!(
+            "Ada {} masalah yang perlu diperbaiki (lihat tanda ✗ di bawah).",
+            count("rusak")
+        )
+    } else if penting_belum > 0 {
+        "Belum siap dipakai: bagian penting belum diatur (lihat tanda ○).".to_string()
+    } else if count("belum_diatur") + count("tidak_didukung") > 0 {
+        "Sehat. Beberapa fitur opsional belum diatur/nonaktif — itu bukan error.".to_string()
+    } else {
+        "Sehat, semua cek siap.".to_string()
+    };
     LogRecord::new(
         if overall == "rusak" { "error" } else { "info" },
         "doctor",
         "DOCTOR_DONE",
         format!(
-            "doctor selesai: {} ({} cek, {} rusak, {} belum diatur)",
+            "doctor selesai: {} ({} cek, {} rusak, {} belum diatur, {} tidak didukung)",
             overall,
             c.list.len(),
             count("rusak"),
-            count("belum_diatur")
+            count("belum_diatur"),
+            count("tidak_didukung")
         ),
     )
     .field("deep", deep.to_string())
@@ -890,6 +986,7 @@ pub fn doctor_with_active(
     json!({
         "ok": count("rusak") == 0,
         "status": overall,
+        "kesimpulan": kesimpulan,
         "deep": deep,
         "active": active || deep,
         "ringkasan": {
@@ -920,7 +1017,19 @@ mod tests {
         assert_eq!(find("db_integrity").unwrap()["status"], "siap");
         assert_eq!(find("db_fts5").unwrap()["status"], "siap");
         assert_eq!(find("provider").unwrap()["status"], "belum_diatur");
+        // satu baris per cek, label + opsional selalu ada, ada kesimpulan
+        let mut names: Vec<&str> = checks.iter().filter_map(|x| x["name"].as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), checks.len());
+        assert!(report["kesimpulan"]
+            .as_str()
+            .unwrap()
+            .contains("Belum siap"));
+        assert_eq!(find("telegram").unwrap()["opsional"], true);
+        assert_eq!(find("provider").unwrap()["opsional"], false);
         for check in checks {
+            assert!(check["label"].is_string());
             assert!(check["dampak"].is_string());
             assert!(check["perbaikan"].is_string());
             assert!(["siap", "belum_diatur", "tidak_didukung", "rusak"]

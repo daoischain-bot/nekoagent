@@ -89,8 +89,18 @@ pub fn approval_expired(expires_ms: i64, now_ms: i64) -> bool {
     now_ms >= expires_ms
 }
 
-/// Parse approval callback_data "apv:<nonce>:<1|0>".
-pub fn parse_approval_callback(data: &str) -> Option<(String, bool)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    Once,
+    /// Izinkan selamanya — hanya untuk aksi persis ini (hash), bukan tool.
+    AlwaysExact,
+    Deny,
+}
+
+/// Parse approval callback_data "apv:<nonce>:<1|2|0>"
+/// (1 = sekali, 2 = selamanya untuk perintah persis ini, 0 = tolak).
+#[allow(dead_code)]
+pub fn parse_approval_callback_ex(data: &str) -> Option<(String, ApprovalChoice)> {
     let mut parts = data.split(':');
     if parts.next()? != "apv" {
         return None;
@@ -100,10 +110,17 @@ pub fn parse_approval_callback(data: &str) -> Option<(String, bool)> {
         return None;
     }
     match parts.next()? {
-        "1" => Some((nonce.to_string(), true)),
-        "0" => Some((nonce.to_string(), false)),
+        "1" => Some((nonce.to_string(), ApprovalChoice::Once)),
+        "2" => Some((nonce.to_string(), ApprovalChoice::AlwaysExact)),
+        "0" => Some((nonce.to_string(), ApprovalChoice::Deny)),
         _ => None,
     }
+}
+
+/// Back-compat wrapper: approved (once or always) vs denied.
+#[allow(dead_code)]
+pub fn parse_approval_callback(data: &str) -> Option<(String, bool)> {
+    parse_approval_callback_ex(data).map(|(n, c)| (n, c != ApprovalChoice::Deny))
 }
 
 /// Sniff a simple MIME type / extension from magic bytes. Returns
@@ -181,6 +198,22 @@ fn gateway_mode_label(mode: &str) -> &'static str {
     }
 }
 
+/// Strip embedded `[CODE]`, redact, one line, bounded — for provider/tool
+/// error strings shown to the user exactly once.
+fn clean_user_error(msg: &str) -> String {
+    let redacted = log::redact(msg);
+    let first = redacted.lines().next().unwrap_or("").trim();
+    let first = if first.starts_with('[') {
+        match first.find("] ") {
+            Some(p) => first[p + 2..].trim(),
+            None => first,
+        }
+    } else {
+        first
+    };
+    util::truncate(first, 300)
+}
+
 fn log_err(code: &str, msg: impl Into<String>) -> LogRecord {
     LogRecord::new("error", "telegram", code, msg)
 }
@@ -207,10 +240,21 @@ impl ApiError {
         }
         rec.emit();
     }
+    /// One clean sentence for the user: no error code, no trace, no raw
+    /// Bot API description. Detail stays in the log file.
     fn summary(&self) -> String {
-        let rec = log_err(self.code, self.message.clone())
-            .hint("cek `neko logs --component telegram` untuk detail");
-        log::user_summary(&rec)
+        match self.code {
+            "TELEGRAM_AUTH" => {
+                "⚠️ Bot Telegram belum terhubung. Periksa token di `neko setup` bagian Telegram."
+                    .into()
+            }
+            "TELEGRAM_DOWNLOAD" => "⚠️ File gagal diunduh dari Telegram. Coba kirim ulang.".into(),
+            "TELEGRAM_UPLOAD" => "⚠️ File gagal dikirim ke Telegram. Coba lagi.".into(),
+            "TELEGRAM_429" => {
+                "⚠️ Telegram sedang membatasi pengiriman; coba lagi sebentar lagi.".into()
+            }
+            _ => "⚠️ Gagal terhubung ke Telegram. Coba lagi sebentar lagi.".into(),
+        }
     }
 }
 
@@ -657,7 +701,10 @@ pub struct ApprovalRequest<'a> {
     pub user_id: i64,
     pub task_id: &'a str,
     pub tool: &'a str,
+    /// Aksi utuh yang ditampilkan ke user (sudah teredaksi oleh pemanggil;
+    /// diredaksi lagi di sini sebelum dikirim/disimpan).
     pub summary: &'a str,
+    pub risk: &'a str,
     pub action_hash: &'a str,
     /// 0 = TTL bawaan.
     pub ttl_seconds: u64,
@@ -686,6 +733,7 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
         task_id,
         tool,
         summary,
+        risk,
         action_hash,
         ttl_seconds,
     } = req;
@@ -706,14 +754,18 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
             return false;
         }
     }
-    let keyboard = json!({"inline_keyboard": [[
-        {"text": "✅ Setujui", "callback_data": format!("apv:{}:1", nonce)},
-        {"text": "❌ Tolak", "callback_data": format!("apv:{}:0", nonce)},
-    ]]});
+    let keyboard = json!({"inline_keyboard": [
+        [{"text": "✅ Izinkan sekali", "callback_data": format!("apv:{}:1", nonce)}],
+        [{"text": "♾️ Izinkan selamanya untuk perintah persis ini", "callback_data": format!("apv:{}:2", nonce)}],
+        [{"text": "❌ Tolak", "callback_data": format!("apv:{}:0", nonce)}],
+    ]});
+    // Aksi UTUH + risiko ditampilkan (send_text memecah pesan panjang,
+    // keyboard di potongan terakhir); tidak dipotong diam-diam.
     let text = format!(
-        "🔐 Perlu persetujuan\nTool: {}\n{}\nHash aksi: {}\nBerlaku {} menit.",
+        "🔐 Perlu persetujuan\nRisiko: {}\nTool: {}\n{}\n\nHash aksi persis: {}\nBerlaku {} menit. Pilihan selamanya hanya berlaku untuk aksi persis ini, bukan untuk tool-nya.",
+        if risk.is_empty() { "tidak diketahui" } else { risk },
         tool,
-        util::truncate(summary, 1500),
+        log::redact(summary),
         &action_hash[..action_hash.len().min(16)],
         ttl_ms / 60000
     );
@@ -722,7 +774,7 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
             // Manusia mungkin tidak membuka Telegram: bunyikan notifikasi lokal.
             crate::android::notify(
                 "NekoAgent: perlu persetujuan",
-                &format!("{} — {}", tool, util::truncate(summary, 160)),
+                &format!("{} — {}", tool, util::truncate(&log::redact(summary), 160)),
             );
             let conn = db.lock().unwrap();
             let _ = conn.execute(
@@ -769,7 +821,10 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
             }
         };
         match status.as_str() {
-            "approved" => {
+            "approved" | "approved_always" => {
+                if status == "approved_always" && stored_hash == action_hash {
+                    crate::agent::record_always_approval(db, action_hash);
+                }
                 if stored_hash != action_hash {
                     log_err(
                         "TELEGRAM_CALLBACK",
@@ -786,17 +841,20 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
             "expired" => return false,
             _ => {
                 if approval_expired(expires_ms, util::now_ms()) {
-                    resolve_approval(db, &nonce, "expired");
-                    crate::android::notify(
-                        "NekoAgent: persetujuan kedaluwarsa",
-                        &format!("{} tidak dijalankan", tool),
-                    );
-                    let _ = send_text(
-                        token,
-                        chat_id,
-                        "⏰ Permintaan persetujuan kedaluwarsa; aksi tidak dijalankan.",
-                        None,
-                    );
+                    // Hanya pemenang transisi yang memberi tahu user:
+                    // kedaluwarsa diberitahukan tepat satu kali.
+                    if resolve_approval(db, &nonce, "expired") {
+                        crate::android::notify(
+                            "NekoAgent: persetujuan kedaluwarsa",
+                            &format!("{} tidak dijalankan", tool),
+                        );
+                        let _ = send_text(
+                            token,
+                            chat_id,
+                            "⏰ Permintaan persetujuan kedaluwarsa; aksi tidak dijalankan.",
+                            None,
+                        );
+                    }
                     return false;
                 }
             }
@@ -1140,6 +1198,20 @@ impl Gateway {
     }
 }
 
+/// Penanda keadaan gateway di meta DB (`running`/`stopped:<sebab>` +
+/// waktu), supaya polling yang mati terlihat dari status/doctor, bukan
+/// diam-diam. `telegram_last_poll_ms` = poll sukses terakhir.
+pub fn gateway_state(db: &Db) -> Option<String> {
+    crate::store::meta_get(db, "telegram_gateway_state")
+}
+fn mark_gateway(db: &Db, state: &str) {
+    crate::store::meta_set(
+        db,
+        "telegram_gateway_state",
+        &format!("{}:{}", state, util::now_ms()),
+    );
+}
+
 /// Long-polling gateway. Blocks until `stop` is set. Inbox rows + offset are
 /// committed in one transaction before processing, and leftover pending rows
 /// from a previous crash are processed first on startup.
@@ -1148,6 +1220,11 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
         Ok(t) => t,
         Err(e) => {
             e.log(0);
+            mark_gateway(db, "stopped:token_belum_diatur");
+            crate::android::notify(
+                "NekoAgent: gateway Telegram mati",
+                "Token Telegram belum diatur; polling tidak berjalan.",
+            );
             return;
         }
     };
@@ -1192,6 +1269,11 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
             log_err("TELEGRAM_AUTH", "getMe gagal; gateway tidak dimulai")
                 .cause(e.message)
                 .emit();
+            mark_gateway(db, "stopped:getme_gagal");
+            crate::android::notify(
+                "NekoAgent: gateway Telegram mati",
+                "getMe gagal; polling tidak dimulai. Cek token/koneksi.",
+            );
             return;
         }
     };
@@ -1251,8 +1333,11 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
     // Crash recovery: process anything persisted but not yet handled.
     process_pending_inbox(&gw);
 
+    mark_gateway(db, "running");
     let poll_timeout = cfg.telegram.poll_timeout_seconds.clamp(5, 50);
     let mut backoff_s = 1u64;
+    let mut consecutive_poll_failures = 0u32;
+    let mut poll_outage_notified = false;
     while !stop.load(Ordering::SeqCst) {
         dispatch_queued(&gw);
         let offset: i64 = crate::store::meta_get(db, "telegram_offset")
@@ -1271,6 +1356,25 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
         ) {
             Ok(v) => {
                 backoff_s = 1;
+                if poll_outage_notified {
+                    LogRecord::new(
+                        "info",
+                        "telegram",
+                        "TELEGRAM_POLL_RECOVERED",
+                        format!(
+                            "polling Telegram pulih setelah {} kegagalan beruntun",
+                            consecutive_poll_failures
+                        ),
+                    )
+                    .emit();
+                    crate::android::notify(
+                        "NekoAgent: gateway Telegram pulih",
+                        "Polling berjalan lagi.",
+                    );
+                    poll_outage_notified = false;
+                }
+                consecutive_poll_failures = 0;
+                crate::store::meta_set(db, "telegram_last_poll_ms", &util::now_ms().to_string());
                 v
             }
             Err(e) => {
@@ -1278,6 +1382,28 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
                     break;
                 }
                 e.log(0);
+                consecutive_poll_failures += 1;
+                mark_gateway(db, &format!("polling_gagal_{}x", consecutive_poll_failures));
+                // Mati berkepanjangan harus terlihat: log jelas + satu
+                // notifikasi per outage (bukan spam tiap retry).
+                if consecutive_poll_failures >= 5 && !poll_outage_notified {
+                    poll_outage_notified = true;
+                    LogRecord::new(
+                        "error",
+                        "telegram",
+                        "TELEGRAM_POLL_DOWN",
+                        format!(
+                            "polling Telegram gagal {} kali beruntun; gateway dianggap mati sampai poll berikutnya sukses",
+                            consecutive_poll_failures
+                        ),
+                    )
+                    .hint("cek koneksi/token; lihat telegram_gateway_state dan telegram_last_poll_ms")
+                    .emit();
+                    crate::android::notify(
+                        "NekoAgent: polling Telegram mati",
+                        "Polling gagal beruntun; pesan Telegram tidak diterima sampai pulih.",
+                    );
+                }
                 let wait = e.retry_after_s.map(|s| s.min(120)).unwrap_or(backoff_s);
                 backoff_s = (backoff_s * 2).min(60);
                 sleep_interruptible(stop, Duration::from_secs(wait));
@@ -1314,6 +1440,7 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
     if wake_lock_held {
         crate::android::wake_lock(false);
     }
+    mark_gateway(db, "stopped");
     LogRecord::new(
         "info",
         "telegram",
@@ -1605,7 +1732,7 @@ fn handle_voice(gw: &Gateway, chat_id: i64, user_id: i64, voice: &Value) {
                 chat_id,
                 &format!(
                     "🎙️ Transkripsi gagal ({}). Audio disimpan dan diantrekan: {}",
-                    e,
+                    clean_user_error(&e),
                     dl.artifact_path.display()
                 ),
             );
@@ -1842,12 +1969,21 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
                         false,
                     );
                 }),
-                on_tool: Box::new(move |name: &str, summary: &str| {
+                on_tool: Box::new(move |label: &str, status: &str| {
+                    // Label dari agent sudah tanpa argumen mentah; tetap
+                    // diredaksi + satu baris sebagai pertahanan grup.
+                    let icon = match status {
+                        "ok" => "✅",
+                        "error" => "⚠️",
+                        _ => "🔧",
+                    };
+                    let safe =
+                        util::truncate(log::redact(label).lines().next().unwrap_or("tool"), 120);
                     let mut st = stream_tool.lock().unwrap();
-                    st.tool_line = format!("🔧 {} {}", name, util::truncate(summary, 120));
+                    st.tool_line = format!("{} {}", icon, safe);
                     maybe_edit(&mut st, &token_tool, chat_id, status_id, edit_min_ms, false);
                 }),
-                approve: Box::new(move |tool: &str, summary: &str, action_hash: &str| {
+                approve: Box::new(move |summary: &str, risk: &str, action_hash: &str| {
                     if stop_approve.load(Ordering::SeqCst) {
                         return false;
                     }
@@ -1862,8 +1998,12 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
                             chat_id,
                             user_id,
                             task_id: "",
-                            tool,
+                            tool: summary
+                                .lines()
+                                .find_map(|l| l.strip_prefix("Tool: "))
+                                .unwrap_or("tool"),
                             summary,
+                            risk,
                             action_hash,
                             ttl_seconds: 0,
                         },
@@ -1926,19 +2066,25 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
                 }
             }
             Err(err) => {
-                let rec = log_err(
-                    "TELEGRAM_SEND",
-                    format!("tugas chat gagal: {}", log::redact(&err)),
-                )
-                .session(&session_id)
-                .hint("coba /retry, atau cek /doctor dan /logs");
-                let summary = log::user_summary(&rec);
-                rec.emit();
-                crate::android::notify("NekoAgent: tugas gagal", &util::truncate(&summary, 160));
+                // Tepat satu pesan error bersih ke user (outcome agent sudah
+                // tanpa kode/trace); detail lengkap hanya ke file log.
+                log_err("TELEGRAM_SEND", "tugas chat gagal")
+                    .cause(log::redact(&err))
+                    .session(&session_id)
+                    .hint("coba /retry, atau cek /doctor dan /logs")
+                    .emit();
+                let summary =
+                    if err.trim_start().starts_with('⚠') || err.trim_start().starts_with('⛔') {
+                        log::redact(err.trim())
+                    } else {
+                        format!("⚠️ {}", clean_user_error(&err))
+                    };
                 if status_id != 0 {
-                    let _ = edit_text(&token, chat_id, status_id, &summary, None);
+                    if edit_text(&token, chat_id, status_id, &summary, None).is_err() {
+                        let _ = send_text(&token, chat_id, &summary, None);
+                    }
                 } else {
-                    let _ = send_message(&cfg, &secrets, chat_id, &summary);
+                    let _ = send_text(&token, chat_id, &summary, None);
                 }
             }
         }
@@ -2139,7 +2285,13 @@ fn cmd_model(gw: &Gateway, chat_id: i64, arg: &str) {
                     log_err("TELEGRAM_SEND", "list_models provider gagal")
                         .cause(e.to_string())
                         .emit();
-                    gw.reply(chat_id, &format!("Gagal mengambil daftar model: {}", e));
+                    gw.reply(
+                        chat_id,
+                        &format!(
+                            "⚠️ Gagal mengambil daftar model: {}",
+                            clean_user_error(&e.message)
+                        ),
+                    );
                 }
             },
         }
@@ -2207,7 +2359,7 @@ fn cmd_tts(gw: &Gateway, chat_id: i64, arg: &str) {
         ),
         Some(Err(e)) => {
             log_err("TELEGRAM_SEND", "TTS gagal").cause(e.clone()).emit();
-            gw.reply(chat_id, &format!("TTS gagal: {}", e));
+            gw.reply(chat_id, &format!("⚠️ TTS gagal: {}", clean_user_error(&e)));
         }
         Some(Ok(bytes)) => {
             let (_, ext, _) = sniff_mime(&bytes);
@@ -2308,12 +2460,10 @@ fn cmd_logs(gw: &Gateway, chat_id: i64, component: &str) {
     let mut out = String::from("🧾 Log error terakhir:\n");
     for r in records.iter().rev().take(15) {
         out.push_str(&format!(
-            "• {} [{}] {} — {} trace={}\n",
+            "• {} {} — {}\n",
             r.time,
             r.component,
-            r.code,
-            util::truncate(&r.message, 160),
-            r.trace_id
+            util::truncate(&log::redact(&r.message), 160)
         ));
     }
     gw.reply(chat_id, &out);
@@ -2514,7 +2664,7 @@ fn handle_callback(gw: &Gateway, cb: &Value) {
         return;
     }
 
-    if let Some((nonce, approved)) = parse_approval_callback(data) {
+    if let Some((nonce, choice)) = parse_approval_callback_ex(data) {
         handle_approval_callback(
             gw,
             callback_id,
@@ -2522,7 +2672,7 @@ fn handle_callback(gw: &Gateway, cb: &Value) {
             chat_id,
             message_id,
             &nonce,
-            approved,
+            choice,
         );
         return;
     }
@@ -2579,7 +2729,7 @@ fn handle_approval_callback(
     chat_id: i64,
     message_id: i64,
     nonce: &str,
-    approved: bool,
+    choice: ApprovalChoice,
 ) {
     let record = {
         let conn = gw.db.lock().unwrap();
@@ -2624,17 +2774,17 @@ fn handle_approval_callback(
         return;
     }
     if approval_expired(expires_ms, util::now_ms()) {
-        resolve_approval(&gw.db, nonce, "expired");
+        let won = resolve_approval(&gw.db, nonce, "expired");
         answer_callback(&gw.token, callback_id, "⏰ Sudah kedaluwarsa.");
-        if message_id != 0 {
+        if won && message_id != 0 {
             let _ = edit_text(
                 &gw.token,
                 chat_id,
                 message_id,
                 &format!(
-                    "⏰ Persetujuan kedaluwarsa\nTool: {}\n{}",
+                    "⏰ Persetujuan kedaluwarsa; aksi tidak dijalankan.\nTool: {}\n{}",
                     tool,
-                    util::truncate(&summary, 500)
+                    log::redact(&summary)
                 ),
                 None,
             );
@@ -2649,7 +2799,12 @@ fn handle_approval_callback(
         answer_callback(&gw.token, callback_id, "Hash aksi kosong; ditolak.");
         return;
     }
-    let new_status = if approved { "approved" } else { "denied" };
+    let approved = choice != ApprovalChoice::Deny;
+    let new_status = match choice {
+        ApprovalChoice::Once => "approved",
+        ApprovalChoice::AlwaysExact => "approved_always",
+        ApprovalChoice::Deny => "denied",
+    };
     if !resolve_approval(&gw.db, nonce, new_status) {
         // Lost the race: another callback already decided (single-use).
         answer_callback(&gw.token, callback_id, "Sudah diputuskan sebelumnya.");
@@ -2658,10 +2813,10 @@ fn handle_approval_callback(
     answer_callback(
         &gw.token,
         callback_id,
-        if approved {
-            "✅ Disetujui"
-        } else {
-            "❌ Ditolak"
+        match choice {
+            ApprovalChoice::Once => "✅ Diizinkan sekali",
+            ApprovalChoice::AlwaysExact => "♾️ Diizinkan selamanya untuk perintah persis ini",
+            ApprovalChoice::Deny => "❌ Ditolak",
         },
     );
     if message_id != 0 {
@@ -2670,11 +2825,17 @@ fn handle_approval_callback(
             chat_id,
             message_id,
             &format!(
-                "{} {}\nTool: {}\n{}\nHash aksi: {}",
+                "{} {}\nTool: {}\n{}\nHash aksi persis: {}",
                 if approved { "✅" } else { "❌" },
-                if approved { "Disetujui" } else { "Ditolak" },
+                match choice {
+                    ApprovalChoice::Once => "Diizinkan sekali",
+                    ApprovalChoice::AlwaysExact => {
+                        "Diizinkan selamanya untuk perintah persis ini saja"
+                    }
+                    ApprovalChoice::Deny => "Ditolak",
+                },
                 tool,
-                util::truncate(&summary, 800),
+                log::redact(&summary),
                 &action_hash[..action_hash.len().min(16)]
             ),
             None,
@@ -2733,7 +2894,10 @@ mod tests {
             Some(("abc123".into(), false))
         );
         assert_eq!(parse_approval_callback("apv::1"), None);
-        assert_eq!(parse_approval_callback("apv:abc:2"), None);
+        assert_eq!(
+            parse_approval_callback("apv:abc:2"),
+            Some(("abc".into(), true))
+        ); // 2 = selamanya persis
         assert_eq!(parse_approval_callback("set:mode:mixed"), None);
         assert_eq!(parse_approval_callback("apv:bad nonce!:1"), None);
         assert!(approval_expired(1000, 1000));
@@ -2749,6 +2913,31 @@ mod tests {
         assert!(sniff_mime(b"MZ....").2);
         assert!(sniff_mime(&[0x7F, b'E', b'L', b'F']).2);
         assert_eq!(sniff_mime(b"halo dunia\n").0, "text/plain");
+    }
+
+    #[test]
+    fn approval_callback_always_exact() {
+        assert_eq!(
+            parse_approval_callback_ex("apv:abc123:2"),
+            Some(("abc123".into(), ApprovalChoice::AlwaysExact))
+        );
+        assert_eq!(
+            parse_approval_callback_ex("apv:abc123:1"),
+            Some(("abc123".into(), ApprovalChoice::Once))
+        );
+        assert_eq!(
+            parse_approval_callback("apv:abc123:2"),
+            Some(("abc123".into(), true))
+        );
+        assert_eq!(parse_approval_callback_ex("apv:abc123:3"), None);
+    }
+
+    #[test]
+    fn clean_error_no_code_no_secret() {
+        let e = clean_user_error("[TELEGRAM_429] lambat token=supersecret123\ntrace=xyz");
+        assert!(!e.contains("TELEGRAM_429"), "{}", e);
+        assert!(!e.contains("supersecret123"), "{}", e);
+        assert!(!e.contains("trace"), "{}", e);
     }
 
     #[test]

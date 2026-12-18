@@ -13,18 +13,7 @@ use crate::config::{save_config, Config, Paths, ProviderCfg, Secrets};
 use crate::log::LogRecord;
 use crate::util;
 
-pub const STEPS: &[&str] = &[
-    "identitas",
-    "provider",
-    "tools",
-    "web",
-    "browser",
-    "telegram",
-    "gateway",
-    "heartbeat",
-    "memory",
-    "logging",
-];
+pub const STEPS: &[&str] = &["provider", "telegram"];
 
 fn log_err(code: &str, msg: impl Into<String>, cause: impl Into<String>) {
     LogRecord::new("error", "setup", code, msg)
@@ -115,60 +104,6 @@ impl Input {
             v
         }
     }
-    fn yes_no(&mut self, label: &str, current: bool) -> bool {
-        let v = self
-            .line(&format!(
-                "{} [{}] (y/n): ",
-                label,
-                if current { "y" } else { "n" }
-            ))
-            .to_lowercase();
-        match v.as_str() {
-            "y" | "ya" | "yes" | "true" | "1" => true,
-            "n" | "tidak" | "no" | "false" | "0" => false,
-            _ => current,
-        }
-    }
-    /// Pilihan bernomor; Enter = nilai saat ini bila ada di daftar, selain itu pilihan pertama.
-    fn choice(&mut self, label: &str, options: &[(&str, &str)], current: &str) -> String {
-        println!("{}", label);
-        for (i, (val, desc)) in options.iter().enumerate() {
-            println!(
-                "  {}. {}{}",
-                i + 1,
-                desc,
-                if *val == current { " (sekarang)" } else { "" }
-            );
-        }
-        let v = self.line("Pilih nomor (Enter = tetap): ");
-        if v.is_empty() {
-            if options.iter().any(|(val, _)| *val == current) {
-                return current.to_string();
-            }
-            return options
-                .first()
-                .map(|(val, _)| val.to_string())
-                .unwrap_or_default();
-        }
-        if let Ok(n) = v.parse::<usize>() {
-            if n >= 1 && n <= options.len() {
-                return options[n - 1].0.to_string();
-            }
-        }
-        // terima juga nilai langsung
-        if let Some((val, _)) = options.iter().find(|(val, _)| *val == v) {
-            return val.to_string();
-        }
-        println!("Pilihan tidak dikenal, memakai: {}", current);
-        current.to_string()
-    }
-    fn tri(&mut self, label: &str, current: &str) -> String {
-        self.choice(
-            label,
-            &[("auto", "auto"), ("true", "true"), ("false", "false")],
-            current,
-        )
-    }
 }
 
 fn parse_i64_list(s: &str) -> Vec<i64> {
@@ -178,13 +113,6 @@ fn parse_i64_list(s: &str) -> Vec<i64> {
 }
 
 // ---------- langkah-langkah ----------
-fn step_identitas(inp: &mut Input, cfg: &mut Config) {
-    cfg.agent.display_name = inp.ask("Nama tampilan", &cfg.agent.display_name.clone());
-    cfg.agent.persona = inp.ask("Persona", &cfg.agent.persona.clone());
-    cfg.agent.language = inp.ask("Bahasa", &cfg.agent.language.clone());
-    cfg.agent.timezone = inp.ask("Timezone", &cfg.agent.timezone.clone());
-}
-
 fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths: &Paths) {
     if cfg.providers.is_empty() {
         cfg.providers.push(ProviderCfg::default());
@@ -207,39 +135,27 @@ fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths
         return;
     }
     let api_key = secrets.get(&p.api_key_env);
-    println!("Mengambil daftar model...");
+    print!("Mengambil daftar model... ");
+    let _ = std::io::stdout().flush();
     match crate::provider::list_models(&p, api_key.as_deref(), &[]) {
         Ok(models) if !models.is_empty() => {
-            println!("{} model ditemukan", models.len());
-            for (i, m) in models.iter().enumerate() {
-                println!(
-                    "  {}. {}{}",
-                    i + 1,
-                    m,
-                    if *m == p.model { " (aktif)" } else { "" }
-                );
-            }
-            let v = inp.line("Pilih model utama: ");
-            if v.is_empty() {
-                if p.model.is_empty() {
-                    p.model = models[0].clone();
-                }
-            } else if let Ok(n) = v.parse::<usize>() {
-                if n >= 1 && n <= models.len() {
-                    p.model = models[n - 1].clone();
-                } else {
-                    p.model = v;
-                }
-            } else {
-                p.model = v;
+            println!("{} model", models.len());
+            if let Some(m) = crate::ui::pick_model(&models, &p.model) {
+                p.model = m;
             }
         }
         Ok(_) => {
-            println!("Daftar model kosong.");
+            println!("kosong.");
             p.model = inp.ask("Model", &p.model.clone());
         }
         Err(e) => {
-            println!("Gagal mengambil daftar model: {}", e.message);
+            println!(
+                "\n{}",
+                crate::ui::notify_err(
+                    &format!("Gagal mengambil daftar model: {}", e.message),
+                    None
+                )
+            );
             p.model = inp.ask("Model", &p.model.clone());
         }
     }
@@ -250,106 +166,31 @@ fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths
                 .as_str()
                 .unwrap_or("unknown");
             if tc == "supported" {
-                println!("Tes model... OK, tool-calling didukung");
+                println!(
+                    "{}",
+                    crate::ui::notify_ok("Tes model OK, tool-calling didukung.", None)
+                );
             } else {
-                println!("Tes model... tool-calling: {}", tc);
+                println!(
+                    "{}",
+                    crate::ui::notify_warn(&format!("Tes model: tool-calling {}.", tc), None)
+                );
             }
         }
     }
     cfg.providers[0] = p;
 }
 
-fn step_tools(inp: &mut Input, cfg: &mut Config) {
-    cfg.tools.shell = inp.yes_no("Tool shell", cfg.tools.shell);
-    cfg.tools.files = inp.yes_no("Tool file", cfg.tools.files);
-    cfg.tools.git = inp.yes_no("Tool git", cfg.tools.git);
-    cfg.tools.web_fetch = inp.yes_no("Web fetch", cfg.tools.web_fetch);
-    cfg.tools.web_search = inp.yes_no("Web search", cfg.tools.web_search);
-    cfg.tools.mcp = inp.yes_no("MCP", cfg.tools.mcp);
-    cfg.tools.browsing = inp.choice(
-        "Browsing:",
-        &[
-            ("auto", "auto"),
-            ("fetch", "fetch saja"),
-            ("obscura", "Obscura saja"),
-            ("chromium", "Chromium saja"),
-            ("firefox", "Firefox"),
-            ("external", "browser eksternal"),
-            ("off", "mati"),
-        ],
-        &cfg.tools.browsing.clone(),
-    );
-    cfg.tools.termux_api = inp.tri("Termux:API", &cfg.tools.termux_api.clone());
-    cfg.tools.lsp = inp.tri("LSP", &cfg.tools.lsp.clone());
-    cfg.features.subagents = inp.yes_no("Subagent", cfg.features.subagents);
-    cfg.features.multi_agent = inp.yes_no("Multi-agent", cfg.features.multi_agent);
-    cfg.features.voice = inp.tri("Voice", &cfg.features.voice.clone());
-    cfg.features.vision = inp.tri("Vision", &cfg.features.vision.clone());
-}
-
-fn step_web(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
-    cfg.web.search_base_url = inp.ask("Base URL search", &cfg.web.search_base_url.clone());
-    if !cfg.web.search_base_url.is_empty() {
-        let key = inp.line("API key: ");
-        if !key.is_empty() {
-            secrets.set(&cfg.web.search_api_key_env.clone(), &key);
-        }
-    }
-    if let Ok(n) = inp
-        .ask(
-            "Timeout fetch (detik)",
-            &cfg.web.fetch_timeout_seconds.to_string(),
-        )
-        .parse()
-    {
-        cfg.web.fetch_timeout_seconds = n;
-    }
-    cfg.web.allow_private_network = inp.yes_no("Jaringan privat", cfg.web.allow_private_network);
-}
-
-fn step_browser(inp: &mut Input, cfg: &mut Config) {
-    cfg.browser.primary_engine = inp.choice(
-        "Browser utama:",
-        &[
-            ("obscura", "Obscura"),
-            ("chromium", "Chromium"),
-            ("firefox", "Firefox"),
-            ("fetch", "fetch saja"),
-            ("off", "mati"),
-        ],
-        &cfg.browser.primary_engine.clone(),
-    );
-    cfg.browser.fallback_engine = inp.choice(
-        "Browser kedua/cadangan:",
-        &[
-            ("chromium", "Chromium"),
-            ("obscura", "Obscura"),
-            ("firefox", "Firefox"),
-            ("external", "eksternal"),
-            ("off", "tidak ada"),
-        ],
-        &cfg.browser.fallback_engine.clone(),
-    );
-    cfg.browser.profile = inp.choice(
-        "Profil browser:",
-        &[("ephemeral", "ephemeral"), ("persistent", "persistent")],
-        &cfg.browser.profile.clone(),
-    );
-    cfg.browser.obscura_path = inp.ask("Path Obscura", &cfg.browser.obscura_path.clone());
-    cfg.browser.chromium_path = inp.ask("Path Chromium", &cfg.browser.chromium_path.clone());
-    cfg.browser.headless = inp.yes_no("Headless", cfg.browser.headless);
-    cfg.browser.human_handoff = inp.yes_no("Serah terima manusia", cfg.browser.human_handoff);
-}
-
 fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
-    cfg.telegram.enabled = inp.yes_no("Aktifkan Telegram", cfg.telegram.enabled);
-    if !cfg.telegram.enabled {
+    let token = inp.line("Token bot (Enter = skip): ");
+    if token.is_empty() && secrets.get(&cfg.telegram.token_env).is_none() {
+        cfg.telegram.enabled = false;
         return;
     }
-    let token = inp.line("Token bot: ");
     if !token.is_empty() {
         secrets.set(&cfg.telegram.token_env.clone(), &token);
     }
+    cfg.telegram.enabled = true;
     let allow = cfg
         .telegram
         .allowlist
@@ -357,200 +198,24 @@ fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    cfg.telegram.allowlist = parse_i64_list(&inp.ask("Allowlist user ID", &allow));
-    cfg.telegram.group_policy = inp.choice(
-        "Kebijakan grup:",
-        &[
-            ("mention", "hanya saat di-mention"),
-            ("command", "hanya perintah /"),
-            ("all", "semua pesan"),
-            ("off", "abaikan grup"),
-        ],
-        &cfg.telegram.group_policy.clone(),
-    );
-    let groups = cfg
-        .telegram
-        .group_allowlist
-        .iter()
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    cfg.telegram.group_allowlist = parse_i64_list(&inp.ask("Allowlist grup ID", &groups));
-}
-
-fn step_gateway(inp: &mut Input, cfg: &mut Config) {
-    cfg.power.gateway_mode = inp.choice(
-        "Mode gateway:",
-        &[
-            ("reliable", "Andal"),
-            ("battery_saver", "Hemat"),
-            ("mixed", "Campuran"),
-        ],
-        &cfg.power.gateway_mode.clone(),
-    );
-    cfg.power.wake_lock = inp.choice(
-        "Wake-lock:",
-        &[
-            ("auto", "auto"),
-            ("always", "selalu"),
-            ("never", "tidak pernah"),
-        ],
-        &cfg.power.wake_lock.clone(),
-    );
-}
-
-fn step_heartbeat(inp: &mut Input, cfg: &mut Config) {
-    cfg.features.heartbeat = inp.yes_no("Heartbeat", cfg.features.heartbeat);
-    cfg.features.cron = inp.yes_no("Cron/terjadwal", cfg.features.cron);
-    if let Ok(n) = inp
-        .ask(
-            "Interval heartbeat (detik)",
-            &cfg.power.heartbeat_interval_seconds.to_string(),
-        )
-        .parse()
-    {
-        cfg.power.heartbeat_interval_seconds = n;
-    }
-    cfg.power.quiet_hours = inp.ask("Quiet hours", &cfg.power.quiet_hours.clone());
-    if let Ok(n) = inp
-        .ask(
-            "Baterai minimum heartbeat (%)",
-            &cfg.power.heartbeat_min_battery.to_string(),
-        )
-        .parse()
-    {
-        cfg.power.heartbeat_min_battery = n;
-    }
-    if let Ok(n) = inp
-        .ask(
-            "Baterai minimum kerja berat (%)",
-            &cfg.power.heavy_work_min_battery.to_string(),
-        )
-        .parse()
-    {
-        cfg.power.heavy_work_min_battery = n;
-    }
-    if let Ok(n) = inp
-        .ask("Process budget", &cfg.power.process_budget.to_string())
-        .parse()
-    {
-        cfg.power.process_budget = n;
-    }
-    if let Ok(n) = inp
-        .ask(
-            "Subagent paralel maksimum",
-            &cfg.power.max_parallel_subagents.to_string(),
-        )
-        .parse()
-    {
-        cfg.power.max_parallel_subagents = n;
-    }
-}
-
-fn step_memory(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
-    cfg.memory.consolidation = inp.yes_no("Konsolidasi memori", cfg.memory.consolidation);
-    cfg.memory.embedding = inp.tri("Embedding memori", &cfg.memory.embedding.clone());
-    cfg.features.learning = inp.yes_no("Learning/self-improvement", cfg.features.learning);
-    if cfg.features.learning {
-        cfg.learning.auto_promote = inp.yes_no("Promosi otomatis", cfg.learning.auto_promote);
-        cfg.learning.candidate_build = inp.choice(
-            "Build kandidat:",
-            &[
-                ("auto", "auto"),
-                ("github-actions", "GitHub Actions"),
-                ("local", "lokal di HP"),
-                ("queue", "antre sampai kondisi baik"),
-            ],
-            &cfg.learning.candidate_build.clone(),
-        );
-    }
-    cfg.dashboard.enabled = inp.yes_no("Dashboard web lokal", cfg.dashboard.enabled);
-    cfg.features.dashboard = cfg.dashboard.enabled;
-    if cfg.dashboard.enabled {
-        if let Ok(n) = inp
-            .ask("Port dashboard", &cfg.dashboard.port.to_string())
-            .parse()
-        {
-            cfg.dashboard.port = n;
-        }
-        if secrets.get(&cfg.dashboard.token_env).is_none() {
-            secrets.set(&cfg.dashboard.token_env.clone(), &util::random_hex(24));
-            println!("Token dashboard dibuat.");
-        }
-    }
-    cfg.update.channel_url = inp.ask("URL update", &cfg.update.channel_url.clone());
-    if !cfg.update.channel_url.is_empty() {
-        cfg.update.pinned_signer_pubkey = inp.ask(
-            "Public key signer",
-            &cfg.update.pinned_signer_pubkey.clone(),
-        );
-        cfg.update.auto_update = inp.yes_no("Auto-update", cfg.update.auto_update);
-    }
-}
-
-fn step_logging(inp: &mut Input, cfg: &mut Config) {
-    cfg.logging.debug = inp.yes_no("Logging debug", cfg.logging.debug);
-    if let Ok(n) = inp
-        .ask(
-            "Retensi log (hari)",
-            &cfg.logging.retention_days.to_string(),
-        )
-        .parse()
-    {
-        cfg.logging.retention_days = n;
-    }
-    if let Ok(n) = inp
-        .ask(
-            "Ukuran maks per file log (byte)",
-            &cfg.logging.max_file_bytes.to_string(),
-        )
-        .parse()
-    {
-        cfg.logging.max_file_bytes = n;
-    }
-    if let Ok(n) = inp
-        .ask(
-            "Jumlah file log disimpan",
-            &cfg.logging.keep_files.to_string(),
-        )
-        .parse()
-    {
-        cfg.logging.keep_files = n;
+    cfg.telegram.allowlist = parse_i64_list(&inp.ask("User ID kamu", &allow));
+    if cfg.telegram.group_policy.is_empty() {
+        cfg.telegram.group_policy = "mention".into();
     }
 }
 
 fn run_step(step: &str, inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths: &Paths) {
     match step {
-        "identitas" => step_identitas(inp, cfg),
         "provider" => step_provider(inp, cfg, secrets, paths),
-        "tools" => step_tools(inp, cfg),
-        "web" => step_web(inp, cfg, secrets),
-        "browser" => step_browser(inp, cfg),
         "telegram" => step_telegram(inp, cfg, secrets),
-        "gateway" => step_gateway(inp, cfg),
-        "heartbeat" => step_heartbeat(inp, cfg),
-        "memory" => step_memory(inp, cfg, secrets),
-        "logging" => step_logging(inp, cfg),
-        _ => log_err(
-            "SETUP_UNKNOWN_STEP",
-            format!("langkah setup tidak dikenal: {}", step),
-            "bug internal",
-        ),
+        _ => {}
     }
 }
 
 fn step_title(step: &str) -> &'static str {
     match step {
-        "identitas" => "Identitas",
         "provider" => "Provider",
-        "tools" => "Tools",
-        "web" => "Web fetch/search",
-        "browser" => "Browser",
         "telegram" => "Telegram",
-        "gateway" => "Gateway",
-        "heartbeat" => "Heartbeat",
-        "memory" => "Memory",
-        "logging" => "Logging",
         _ => "Langkah",
     }
 }
@@ -624,45 +289,28 @@ pub fn activation_report(cfg: &Config, secrets: &Secrets) -> Value {
     })
 }
 
-fn print_summary(cfg: &Config, secrets: &Secrets, paths: &Paths) {
+fn print_summary(cfg: &Config, secrets: &Secrets, _paths: &Paths) {
     let report = activation_report(cfg, secrets);
-    println!("\n== Ringkasan aktivasi ==");
-    println!("Status: {}", report["status"].as_str().unwrap_or("-"));
-    if let Some(steps) = report["next_steps"].as_array() {
-        for s in steps {
-            println!("- {}", s.as_str().unwrap_or(""));
-        }
+    let model = report["provider"]["model"].as_str().unwrap_or("");
+    if !model.is_empty() {
+        println!(
+            "{}",
+            crate::ui::notify_ok(
+                &format!("Tersimpan. Model aktif {}", model),
+                Some("Jalankan: neko")
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            crate::ui::notify_warn(
+                "Tersimpan. Provider belum diatur.",
+                Some("Jalankan `neko setup` untuk mengisi provider.")
+            )
+        );
     }
-    // doctor akhir ringkas (pasif); kegagalan membuka DB tidak menggagalkan setup.
-    match crate::store::open(&paths.db()) {
-        Ok(db) => {
-            let d = crate::doctor::doctor(cfg, secrets, &db, paths, false);
-            if let Some(checks) = d["checks"].as_array() {
-                let rusak = checks.iter().filter(|c| c["status"] == "rusak").count();
-                let belum = checks
-                    .iter()
-                    .filter(|c| c["status"] == "belum_diatur")
-                    .count();
-                println!(
-                    "Doctor ringkas: {} cek, {} rusak, {} belum diatur. Detail: `neko doctor`",
-                    checks.len(),
-                    rusak,
-                    belum
-                );
-                for c in checks.iter().filter(|c| c["status"] == "rusak") {
-                    println!(
-                        "  RUSAK {}: {}",
-                        c["name"].as_str().unwrap_or(""),
-                        c["perbaikan"].as_str().unwrap_or("")
-                    );
-                }
-            }
-        }
-        Err(e) => log_err(
-            "SETUP_DOCTOR_SKIPPED",
-            "doctor akhir dilewati: DB tidak dapat dibuka",
-            e,
-        ),
+    if !cfg.telegram.enabled {
+        println!("{}", crate::ui::notify_skip("Telegram dilewati.", None));
     }
 }
 
@@ -846,7 +494,7 @@ pub fn run_setup(cfg: &mut Config, secrets: &mut Secrets, paths: &Paths, args: &
 
     // ---------- interaktif: langsung satu-satu, Enter = skip/default ----------
     let mut inp = Input::new();
-    println!("NekoAgent setup");
+    println!("{}\nSetup", crate::ui::banner(env!("CARGO_PKG_VERSION")));
     cfg.agent.permission_mode = "workspace".into();
     paths.ensure_all(cfg);
     let total = STEPS.len();

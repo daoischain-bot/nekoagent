@@ -858,11 +858,11 @@ fn tool_bash(
             "mode read-only: perintah mutasi/kirim keluar ditolak",
         );
     }
-    let allowlisted = cfg
-        .permissions
-        .allow
-        .iter()
-        .any(|a| a == "bash" || a == "bash:*");
+    let allowlisted = cfg.permissions.allow.iter().any(|a| {
+        a.strip_prefix("bash:")
+            .map(|p| !p.is_empty() && p != "*" && command.contains(p))
+            .unwrap_or(false)
+    });
     if (destructive || outward) && !allowlisted {
         let risk = if destructive || outward {
             "tinggi"
@@ -2431,12 +2431,7 @@ pub fn execute(
     let central_gate = ask_rule || (risk == "tinggi" && matches!(name, "delegate" | "mcp_call"));
     if central_gate && !(allow_rule && !ask_rule) {
         let hash = util::sha256_hex(format!("{}:{}", name, args).as_bytes());
-        let summary = format!(
-            "{} (risiko {}): {}",
-            name,
-            risk,
-            util::truncate(&args.to_string(), 240)
-        );
+        let summary = format!("{} (risiko {}): {}", name, risk, args);
         if !approve(&summary, risk, &hash) {
             return err(
                 ctx,
@@ -2450,8 +2445,14 @@ pub fn execute(
     }
     let (intent_id, action_hash) = store::intent_begin(db, &ctx.task_id, name, args);
     let mut approve_wrapped = |summary: &str, risk: &str, hash: &str| -> bool {
-        // configured allow rules skip the prompt; ask rules force it.
-        if matches_rule(&cfg.permissions.allow) && !matches_rule(&cfg.permissions.ask) {
+        // Hanya pola prefix spesifik yang boleh melewati prompt; nama tool
+        // telanjang tidak cukup (izin selamanya harus per perintah persis).
+        let specific_allow = cfg.permissions.allow.iter().any(|r| {
+            r.strip_prefix(&format!("{}:", name))
+                .map(|p| !p.is_empty() && p != "*" && args.to_string().contains(p))
+                .unwrap_or(false)
+        });
+        if specific_allow && !matches_rule(&cfg.permissions.ask) {
             return true;
         }
         approve(summary, risk, hash)
