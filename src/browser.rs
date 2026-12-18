@@ -1367,6 +1367,34 @@ pub fn sanitize_snapshot(mut snap: Value) -> Value {
 }
 /// Sesi browser per owner: owner pertama yang membuka sesi memilikinya;
 /// owner lain ditolak sampai sesi ditutup/idle.
+/// Identitas owner browser stabil per manusia: Telegram per chat,
+/// CLI satu pemilik lokal. Bukan per sesi, jadi pemilik asli sesudah
+/// /new tetap bisa human_resume.
+pub fn owner_id(channel: &str, telegram_chat_id: i64, _session_id: &str) -> String {
+    if telegram_chat_id != 0 {
+        format!("telegram:{}", telegram_chat_id)
+    } else if channel == "telegram" {
+        "telegram:0".to_string()
+    } else {
+        "cli".to_string()
+    }
+}
+/// Aksi yang hanya boleh dilakukan owner sesi (termasuk status:
+/// URL/keadaan sesi login tidak bocor ke owner lain).
+pub fn action_owner_gated(action: &str) -> bool {
+    matches!(
+        action,
+        "navigate"
+            | "snapshot"
+            | "click"
+            | "type"
+            | "screenshot"
+            | "download"
+            | "handoff"
+            | "close"
+            | "status"
+    )
+}
 pub fn owner_allowed(current: Option<&str>, requester: &str) -> bool {
     match current {
         None => true,
@@ -1380,7 +1408,7 @@ pub fn human_resume(owner: &str) -> ToolResult {
     expire_idle_session(&mut guard);
     match guard.as_mut() {
         Some(slot) => {
-            if !owner_allowed(slot.owner.as_deref(), owner) && owner != "human" {
+            if !owner_allowed(slot.owner.as_deref(), owner) {
                 return ToolResult::err("BROWSER_OWNER_MISMATCH", "sesi browser milik owner lain");
             }
             slot.last_used = Instant::now();
@@ -1562,17 +1590,7 @@ pub fn browser_tool_owner(
         return ToolResult::err("BROWSER_HUMAN_RESUME_REQUIRED",
             "resume handoff hanya oleh manusia: kirim /browser resume di chat/Telegram sesudah langkah manual selesai");
     }
-    if matches!(
-        action,
-        "navigate"
-            | "snapshot"
-            | "click"
-            | "type"
-            | "screenshot"
-            | "download"
-            | "handoff"
-            | "close"
-    ) {
+    if action_owner_gated(action) {
         let mut guard = static_session().lock().unwrap();
         expire_idle_session(&mut guard);
         if let Some(slot) = guard.as_ref() {

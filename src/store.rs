@@ -245,7 +245,7 @@ pub fn add_node(
 }
 pub fn session_nodes(db: &Db, session: &str, limit: usize) -> Vec<Value> {
     let conn = db.lock().unwrap();
-    let mut stmt = match conn.prepare("SELECT id,parent_id,kind,content,trust,opaque,created_ms FROM nodes WHERE session_id=?1 ORDER BY created_ms DESC LIMIT ?2") {
+    let mut stmt = match conn.prepare("SELECT id,parent_id,kind,content,trust,opaque,created_ms FROM nodes WHERE session_id=?1 ORDER BY rowid DESC LIMIT ?2") {
         Ok(s) => s, Err(e) => { LogRecord::new("error", "sqlite", "NODE_READ_FAILED", "gagal membaca node").cause(e.to_string()).emit(); return vec![]; }
     };
     let rows = stmt.query_map(params![session, limit as i64], |r| {
@@ -276,7 +276,7 @@ pub fn create_task(db: &Db, session: &str, goal: &str) -> String {
     let id = util::new_id("task");
     let conn = db.lock().unwrap();
     if let Err(e) = conn.execute("INSERT INTO tasks(id,session_id,goal,status,created_ms,updated_ms,trace_id) VALUES(?1,?2,?3,'queued',?4,?4,?5)",
-        params![id, session, crate::log::redact(goal), util::now_ms(), crate::log::current_trace()]) {
+        params![id, session, crate::log::redact_goal(goal), util::now_ms(), crate::log::current_trace()]) {
         LogRecord::new("error", "sqlite", "TASK_CREATE_FAILED", "gagal membuat tugas").cause(e.to_string()).emit();
     }
     id
@@ -578,6 +578,61 @@ pub fn last_task_id(db: &Db, session: &str) -> Option<String> {
         |r| r.get::<_, String>(0),
     )
     .ok()
+}
+
+/// Daftar sesi hanya dari himpunan yang diizinkan (mis. sesi milik satu
+/// chat Telegram), urut terakhir diperbarui.
+pub fn list_sessions_among(db: &Db, allowed: &[String]) -> Vec<Value> {
+    if allowed.is_empty() {
+        return vec![];
+    }
+    let conn = db.lock().unwrap();
+    let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id,parent_id,title,agent,provider,model,created_ms,updated_ms,status          FROM sessions WHERE id IN ({}) ORDER BY updated_ms DESC",
+        placeholders
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let rows = stmt.query_map(rusqlite::params_from_iter(allowed.iter()), |r| {
+        Ok(json!({
+            "id": r.get::<_,String>(0)?, "parent_id": r.get::<_,Option<String>>(1)?,
+            "title": r.get::<_,Option<String>>(2)?, "agent": r.get::<_,String>(3)?,
+            "provider": r.get::<_,Option<String>>(4)?, "model": r.get::<_,Option<String>>(5)?,
+            "created_ms": r.get::<_,i64>(6)?, "updated_ms": r.get::<_,i64>(7)?,
+            "status": r.get::<_,String>(8)? }))
+    });
+    rows.map(|it| it.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
+/// Resolve awalan sesi hanya di dalam himpunan yang diizinkan: sesi
+/// chat lain / sesi CLI tidak bisa dipindah dari chat ini.
+pub fn resolve_session_prefix_among(
+    db: &Db,
+    prefix: &str,
+    allowed: &[String],
+) -> Result<String, String> {
+    let prefix = prefix.trim();
+    if prefix.len() < 4 {
+        return Err(
+            "awalan sesi terlalu pendek (min. 4 karakter); pakai /session untuk daftar".into(),
+        );
+    }
+    let _ = db;
+    let matches: Vec<&String> = allowed.iter().filter(|id| id.starts_with(prefix)).collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => Err(format!(
+            "sesi '{}' tidak ditemukan di chat ini; /session untuk daftar",
+            prefix
+        )),
+        n => Err(format!(
+            "awalan '{}' ambigu ({} sesi cocok); pakai awalan lebih panjang",
+            prefix, n
+        )),
+    }
 }
 
 #[cfg(test)]

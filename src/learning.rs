@@ -664,6 +664,61 @@ fn notify_promotion(
     );
 }
 
+/// Pesan chat untuk hasil proses antrean refleksi: user diberi tahu
+/// di chat (CLI/Telegram), bukan hanya lewat notifikasi daemon.
+/// None bila tidak ada yang benar-benar diproses.
+pub fn chat_notice_for_result(result: &Value) -> Option<String> {
+    let results = result.get("results")?.as_array()?;
+    if results.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["📚 Hasil learning:".to_string()];
+    for r in results {
+        let decision = r["decision"].as_str().unwrap_or("?");
+        let kind = r["kind"].as_str().unwrap_or("-");
+        let name = r["name"].as_str().unwrap_or("-");
+        let label = match decision {
+            "promoted" => "dipromosikan (eval lulus)",
+            "pending_approval" => "menunggu persetujuan manusia",
+            "rejected" => "tidak dipromosikan (eval tidak membuktikan)",
+            "rollback" => "gagal, di-rollback",
+            other => other,
+        };
+        lines.push(format!("• {} '{}': {}", kind, name, label));
+    }
+    Some(lines.join("\n"))
+}
+/// Catat pemberitahuan learning untuk ditampilkan di chat berikutnya
+/// (durable di meta; diambil sekali oleh drain_chat_notices).
+pub fn record_chat_notice(db: &Db, notice: &str) {
+    if notice.trim().is_empty() {
+        return;
+    }
+    let key = format!("learning_chat_notice:{}", util::new_id("n"));
+    crate::store::meta_set(db, &key, notice);
+}
+pub fn drain_chat_notices(db: &Db) -> Vec<String> {
+    let conn = db.lock().unwrap();
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT k,v FROM meta WHERE k LIKE 'learning_chat_notice:%' ORDER BY k")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (k, v) in rows {
+        if conn
+            .execute("DELETE FROM meta WHERE k=?1 AND v=?2", params![k, v])
+            .unwrap_or(0)
+            == 1
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
 // ---------- eval proposal nyata (gerbang promosi) ----------
 
 /// Scan statis script tool. Tidak pernah mengeksekusi apa pun.
@@ -1123,7 +1178,14 @@ fn process_queued_reflections_gated(
         }
     }
     LEARNING_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-    json!({"ran": true, "processed": results.len(), "results": results})
+    let out = json!({"ran": true, "processed": results.len(), "results": results});
+    // Hasil diberitahukan di chat, bukan hanya notify_promotion:
+    // notice durable diambil chat CLI berikutnya; jalur Telegram
+    // /learn juga membalas langsung dari hasil yang sama.
+    if let Some(notice) = chat_notice_for_result(&out) {
+        record_chat_notice(db, &notice);
+    }
+    out
 }
 
 // ---------- reflection + automatic promotion ----------

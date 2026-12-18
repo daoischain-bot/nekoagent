@@ -1004,22 +1004,32 @@ pub fn renew_claim(db: &Db, table: &str, id: &str, claimed_ms: i64, now: i64) ->
 /// job panjang tidak dianggap basi dan diduplikasi tick lain.
 pub struct LeaseRenewer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    claimed: std::sync::Arc<std::sync::atomic::AtomicI64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 impl LeaseRenewer {
     pub fn start(db: Db, table: &'static str, id: String, claimed_ms: i64) -> LeaseRenewer {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
+        let claimed = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(claimed_ms));
+        let claimed2 = claimed.clone();
         let handle = std::thread::spawn(move || {
-            let mut claimed = claimed_ms;
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_secs(60));
+                // Tidur terputus-putus agar stop_and_current tidak
+                // menunggu 60 detik.
+                for _ in 0..600 {
+                    if stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 if stop2.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
                 let now = util::now_ms();
-                if renew_claim(&db, table, &id, claimed, now) {
-                    claimed = now;
+                let cur = claimed2.load(std::sync::atomic::Ordering::SeqCst);
+                if renew_claim(&db, table, &id, cur, now) {
+                    claimed2.store(now, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     break;
                 }
@@ -1027,8 +1037,18 @@ impl LeaseRenewer {
         });
         LeaseRenewer {
             stop,
+            claimed,
             handle: Some(handle),
         }
+    }
+    /// Hentikan renewer dan kembalikan claimed_ms terkini (pemilik
+    /// claim untuk finish yang terverifikasi).
+    pub fn stop_and_current(mut self) -> i64 {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.claimed.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 impl Drop for LeaseRenewer {
@@ -1049,17 +1069,30 @@ pub fn power_lease_renew() -> bool {
     write_lease(&lease);
     true
 }
-fn finish_cron(db: &Db, id: &str, status: &str) {
+/// Selesaikan cron hanya oleh pemilik claim (claimed_ms persis):
+/// pekerja basi tidak boleh menimpa claim pekerja baru.
+pub(crate) fn finish_cron(db: &Db, id: &str, status: &str, claimed_ms: i64) -> bool {
     let conn = db.lock().unwrap();
-    if let Err(e) = conn.execute(
-        "UPDATE cron_jobs SET status=?1, claimed_ms=NULL WHERE id=?2 AND status='running'",
-        params![status, id],
+    match conn.execute(
+        "UPDATE cron_jobs SET status=?1, claimed_ms=NULL WHERE id=?2 AND status='running' AND claimed_ms=?3",
+        params![status, id, claimed_ms],
     ) {
-        log_err(
-            "SCHEDULER_CRON_UPDATE_FAILED",
-            "gagal memperbarui status cron",
-            e.to_string(),
-        );
+        Ok(1) => true,
+        Ok(_) => {
+            log_warn(
+                "SCHEDULER_CRON_FINISH_NOT_OWNER",
+                format!("finish cron {} ditolak: bukan pemilik claim", id),
+            );
+            false
+        }
+        Err(e) => {
+            log_err(
+                "SCHEDULER_CRON_UPDATE_FAILED",
+                "gagal memperbarui status cron",
+                e.to_string(),
+            );
+            false
+        }
     }
 }
 fn claim_queue(db: &Db, id: &str, attempts: i64, now: i64) -> Claim {
@@ -1215,6 +1248,19 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
             }
             let mut last_ok = true;
             let mut last_out = String::new();
+            // Satu renewer untuk seluruh runs (run-late runs>1):
+            // renewer per run dengan claimed awal akan gagal renew
+            // sesudah run pertama memperbarui claimed_ms.
+            let renewer = if runs > 0 {
+                Some(LeaseRenewer::start(
+                    db.clone(),
+                    "cron_jobs",
+                    id.clone(),
+                    now,
+                ))
+            } else {
+                None
+            };
             for i in 0..runs {
                 if !process_budget_ok(cfg) {
                     log_warn(
@@ -1225,7 +1271,6 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                     break;
                 }
                 let _lease = power_lease_acquire(cfg, &format!("cron:{}", name));
-                let _renewer = LeaseRenewer::start(db.clone(), "cron_jobs", id.clone(), now);
                 let (ok, out) = execute_job(cfg, secrets, db, paths, &kind, &payload, "cron");
                 power_lease_release(cfg, &format!("cron:{}", name));
                 last_ok = ok;
@@ -1245,6 +1290,7 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                 }
             }
             if runs > 0 {
+                let claimed = renewer.map(|r| r.stop_and_current()).unwrap_or(now);
                 finish_cron(
                     db,
                     &id,
@@ -1255,6 +1301,7 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                     } else {
                         "error"
                     },
+                    claimed,
                 );
             }
             if runs > 0 && !last_ok {
@@ -1347,12 +1394,16 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                 continue;
             }
         }
+        // Queue job panjang juga diperpanjang lease-nya, sama
+        // seperti cron, agar tidak dianggap basi dan diduplikasi.
+        let renewer = LeaseRenewer::start(db.clone(), "queue", id.clone(), now);
         let (ok, out) = execute_job(cfg, secrets, db, paths, &kind, payload, "queue");
+        let claimed = renewer.stop_and_current();
         let conn = db.lock().unwrap();
         if ok {
             let _ = conn.execute(
-                "UPDATE queue SET status='done', claimed_ms=NULL WHERE id=?1 AND status='running'",
-                params![id],
+                "UPDATE queue SET status='done', claimed_ms=NULL WHERE id=?1 AND status='running' AND claimed_ms=?2",
+                params![id, claimed],
             );
             log_info("SCHEDULER_QUEUE_DONE", format!("antrean {} selesai", id));
         } else {
@@ -1362,12 +1413,13 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
             // attempts sudah naik saat claim; gagal = kembali pending
             // dengan backoff, atau exhausted bila percobaan habis.
             let _ = conn.execute(
-                "UPDATE queue SET status=?1, claimed_ms=NULL, last_error=?2, payload=?3 WHERE id=?4 AND status='running'",
+                "UPDATE queue SET status=?1, claimed_ms=NULL, last_error=?2, payload=?3 WHERE id=?4 AND status='running' AND claimed_ms=?5",
                 params![
                     if attempts + 1 >= 5 { "failed" } else { "pending" },
                     util::truncate(&out, 500),
                     p.to_string(),
-                    id
+                    id,
+                    claimed
                 ],
             );
             if attempts + 1 >= 5 {
@@ -1667,7 +1719,7 @@ mod tests {
             Claim::Lost,
             "tick kedua ikut menjalankan cron yang sama"
         );
-        finish_cron(&db, &id, "scheduled");
+        finish_cron(&db, &id, "scheduled", now);
         // DB sedang dipegang: claim Busy seketika, bukan menunggu.
         {
             let _held = db.lock().unwrap();

@@ -275,16 +275,11 @@ pub fn discover(paths: &Paths, db: &Db) -> Vec<Value> {
                     ("review".to_string(), version, pinned_hash)
                 }
                 Some((pinned_hash, version, status)) => {
-                    let status = if status == "review" {
-                        // hash back to pinned value
-                        let _ = conn.execute(
-                            "UPDATE skills SET status='active', updated_ms=?1 WHERE name=?2",
-                            params![now, meta.name],
-                        );
-                        "active".to_string()
-                    } else {
-                        status
-                    };
+                    // Status review TIDAK PERNAH aktif sendiri, walau hash
+                    // sama persis dengan pin (discover pertama mem-pin
+                    // hash skill baru; discover kedua tidak boleh
+                    // mengaktifkannya). Satu-satunya jalan review ->
+                    // active adalah approve_review eksplisit manusia.
                     let _ = conn.execute(
                         "UPDATE skills SET path=?1, trigger_desc=?2, permissions=?3 WHERE name=?4",
                         params![
@@ -523,6 +518,22 @@ pub fn copy_excluded(name: &str) -> bool {
         n.as_str(),
         "target"
             | ".git"
+            | ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".kube"
+            | "artifacts"
+            | "id_rsa"
+            | "id_rsa.pub"
+            | "id_ed25519"
+            | "id_ed25519.pub"
+            | "id_ecdsa"
+            | "id_ecdsa.pub"
+            | "id_dsa"
+            | "id_dsa.pub"
+            | "token.json"
+            | "auth.json"
+            | "credentials.json"
             | "browser-profiles"
             | "logs"
             | "snapshots"
@@ -548,12 +559,22 @@ pub fn copy_excluded(name: &str) -> bool {
 }
 pub fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
     util::ensure_dir(dst).map_err(|e| e.to_string())?;
+    // Tujuan di dalam sumber (mis. candidate_code repo_path kosong =
+    // home, salinan di home/artifacts/candidates/...): subpohon tujuan
+    // tidak boleh ikut tersalin rekursif ke dirinya sendiri.
+    let dst_canon = dst.canonicalize().unwrap_or_else(|_| dst.to_path_buf());
     let rd = std::fs::read_dir(src).map_err(|e| e.to_string())?;
     for e in rd.flatten() {
         if copy_excluded(&e.file_name().to_string_lossy()) {
             continue;
         }
         let p = e.path();
+        if p.is_dir() {
+            let p_canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if dst_canon == p_canon || dst_canon.starts_with(&p_canon) {
+                continue;
+            }
+        }
         if p.is_symlink() {
             continue;
         }

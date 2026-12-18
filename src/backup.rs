@@ -631,6 +631,49 @@ fn reject_symlink_ancestors(home: &Path, rel: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Netralkan DB arsip di staging: approval/always-approval/queue/
+/// inbox/cron lama tidak hidup lagi. Kegagalan SQL apa pun = error
+/// (restore gagal, rollback), tidak pernah ditelan sebagai warn.
+pub(crate) fn neutralize_db(conn: &rusqlite::Connection) -> Result<Value, String> {
+    let now = util::now_ms();
+    let mut neutralized = json!({});
+    let mut run = |sql: &str, key: &str| -> Result<(), String> {
+        match conn.execute(sql, rusqlite::params![now]) {
+            Ok(n) => {
+                neutralized[key] = json!(n);
+                Ok(())
+            }
+            Err(e) => Err(format!("gagal menetralkan {}: {}", key, e)),
+        }
+    };
+    run(
+        "UPDATE approvals SET status='expired' WHERE status='pending' AND ?1 IS NOT NULL",
+        "approvals_expired",
+    )?;
+    run(
+        "DELETE FROM meta WHERE k LIKE 'approval_always:%' AND ?1 IS NOT NULL",
+        "always_approvals_deleted",
+    )?;
+    run(
+        "DELETE FROM meta WHERE k LIKE 'approval_always_label:%' AND ?1 IS NOT NULL",
+        "always_labels_deleted",
+    )?;
+    run(
+        "UPDATE queue SET status='paused_restore' WHERE status='pending' AND ?1 IS NOT NULL",
+        "queue_paused",
+    )?;
+    run(
+        "UPDATE intents SET status='needs_reconciliation', updated_ms=?1 WHERE status='running'",
+        "intents_unknown",
+    )?;
+    run("UPDATE telegram_inbox SET status='skipped_restore', processed_ms=?1 WHERE status='pending'", "telegram_inbox_skipped")?;
+    run("UPDATE tasks SET status='paused', updated_ms=?1 WHERE status IN ('running','executing_tools','calling_model')", "tasks_paused")?;
+    run("UPDATE cron_jobs SET enabled=0, status='paused_restore' WHERE enabled=1 AND ?1 IS NOT NULL", "cron_paused")?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| format!("wal_checkpoint DB arsip gagal: {}", e))?;
+    Ok(neutralized)
+}
+
 pub fn restore(
     cfg: &Config,
     secrets: &Secrets,
@@ -735,6 +778,19 @@ pub fn restore(
         return Ok(report);
     }
 
+    // Restore sungguhan mengambil gateway flock: gateway yang jalan
+    // memegang DB/config lama, restore di bawahnya = keadaan campur.
+    // Flock dipegang sampai restore selesai (drop di akhir fungsi).
+    let _gateway_lock = match crate::try_gateway_lock(&paths.home.join("gateway.lock")) {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(err_log(
+                "RESTORE_GATEWAY_RUNNING",
+                "gateway masih jalan (flock gateway.lock dipegang); hentikan gateway dulu: neko gateway stop",
+                e.to_string(),
+            ))
+        }
+    };
     // Pra-cek tujuan symlink sebelum menulis apa pun (tanpa partial write).
     for (name, _) in &files {
         if name == "manifest.json" || name == "secrets.toml" {
@@ -832,40 +888,18 @@ pub fn restore(
                 ));
             }
         }
-        let now = util::now_ms();
-        let mut run = |sql: &str, key: &str| match conn.execute(sql, rusqlite::params![now]) {
-            Ok(n) => neutralized[key] = json!(n),
-            Err(e) => LogRecord::new(
-                "warn",
-                "backup",
-                "RESTORE_NEUTRALIZE_FAILED",
-                format!("gagal menetralkan {}", key),
-            )
-            .cause(e.to_string())
-            .emit(),
-        };
-        run(
-            "UPDATE approvals SET status='expired' WHERE status='pending' AND ?1 IS NOT NULL",
-            "approvals_expired",
-        );
-        // Izin selamanya dari masa lalu TIDAK hidup lagi sesudah restore.
-        run(
-            "DELETE FROM meta WHERE k LIKE 'approval_always:%' AND ?1 IS NOT NULL",
-            "always_approvals_deleted",
-        );
-        run(
-            "DELETE FROM meta WHERE k LIKE 'approval_always_label:%' AND ?1 IS NOT NULL",
-            "always_labels_deleted",
-        );
-        run(
-            "UPDATE queue SET status='paused_restore' WHERE status='pending' AND ?1 IS NOT NULL",
-            "queue_paused",
-        );
-        run("UPDATE intents SET status='needs_reconciliation', updated_ms=?1 WHERE status='running'", "intents_unknown");
-        run("UPDATE telegram_inbox SET status='skipped_restore', processed_ms=?1 WHERE status='pending'", "telegram_inbox_skipped");
-        run("UPDATE tasks SET status='paused', updated_ms=?1 WHERE status IN ('running','executing_tools','calling_model')", "tasks_paused");
-        run("UPDATE cron_jobs SET enabled=0, status='paused_restore' WHERE enabled=1 AND ?1 IS NOT NULL", "cron_paused");
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        match neutralize_db(&conn) {
+            Ok(n) => neutralized = n,
+            Err(e) => {
+                drop(conn);
+                cleanup(&staging);
+                return Err(err_log(
+                    "RESTORE_NEUTRALIZE_FAILED",
+                    "netralisasi DB arsip gagal; restore dibatalkan, keadaan asli utuh (rollback)",
+                    e,
+                ));
+            }
+        }
     }
     // WAL/SHM staging tidak ikut swap.
     let _ = std::fs::remove_file(staged_root.join("state.sqlite-wal"));

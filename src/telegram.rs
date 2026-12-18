@@ -1158,6 +1158,43 @@ fn synthesize(cfg: &Config, secrets: &Secrets, text: &str) -> Option<Result<Vec<
 // gateway
 // ---------------------------------------------------------------------------
 
+/// /over per USER (bukan per chat): di grup, /over user A tidak
+/// memberi izin tanpa prompt ke tugas user B di chat yang sama.
+/// Memori saja, tidak pernah permanen/DB.
+#[derive(Clone, Default)]
+pub struct UserOver {
+    set: Arc<Mutex<std::collections::HashSet<i64>>>,
+}
+impl UserOver {
+    pub fn set(&self, user_id: i64, on: bool) {
+        let mut g = self.set.lock().unwrap();
+        if on {
+            g.insert(user_id);
+        } else {
+            g.remove(&user_id);
+        }
+    }
+    pub fn active(&self, user_id: i64) -> bool {
+        self.set.lock().unwrap().contains(&user_id)
+    }
+}
+/// Pesan /stop yang jujur soal batas interupsi.
+pub fn stop_reply(running: bool, denied: usize, cancelled: usize) -> String {
+    if running {
+        format!(
+            "🛑 Berhenti diminta: tugas diinterupsi di cek berikutnya (streaming, bash, dan subagent berhenti di batas chunk/langkah), {} persetujuan pending ditolak, {} antrean dibatalkan. Panggilan provider non-streaming/tool lain yang sedang jalan tidak bisa diputus paksa dan menunggu selesai/timeout.",
+            denied, cancelled
+        )
+    } else if denied > 0 || cancelled > 0 {
+        format!(
+            "🛑 Tidak ada tugas berjalan; {} persetujuan pending ditolak, {} antrean dibatalkan.",
+            denied, cancelled
+        )
+    } else {
+        "Tidak ada tugas berjalan di chat ini.".to_string()
+    }
+}
+
 struct Gateway {
     cfg: Config,
     token: String,
@@ -1166,8 +1203,8 @@ struct Gateway {
     db: Db,
     paths: Paths,
     running: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>, // chat_id -> stop flag
-    /// /over per chat: memori saja (sesi), tidak pernah permanen/DB.
-    over: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// /over per user: memori saja, tidak pernah permanen/DB.
+    over: UserOver,
 }
 
 impl Clone for Gateway {
@@ -1187,20 +1224,57 @@ impl Clone for Gateway {
     }
 }
 impl Gateway {
+    /// Sesi milik chat ini saja: daftar durable per chat + sesi aktif
+    /// + sesi lama berjudul "telegram <chat>" (sebelum daftar ada).
+    fn chat_sessions(&self, chat_id: i64) -> Vec<String> {
+        let mut ids: Vec<String> =
+            crate::store::meta_get(&self.db, &format!("tg_sessions_{}", chat_id))
+                .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+                .unwrap_or_default();
+        if let Some(cur) = crate::store::meta_get(&self.db, &format!("tg_session_{}", chat_id)) {
+            if !ids.contains(&cur) {
+                ids.push(cur);
+            }
+        }
+        let title = format!("telegram {}", chat_id);
+        for s in crate::store::list_sessions(&self.db, 200) {
+            if s["title"].as_str() == Some(title.as_str()) {
+                if let Some(id) = s["id"].as_str() {
+                    if !ids.iter().any(|x| x == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        ids
+    }
+    fn remember_chat_session(&self, chat_id: i64, id: &str) {
+        let mut ids = self.chat_sessions(chat_id);
+        if !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+        crate::store::meta_set(
+            &self.db,
+            &format!("tg_sessions_{}", chat_id),
+            &serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()),
+        );
+        crate::store::meta_set(&self.db, &format!("tg_session_{}", chat_id), id);
+    }
     fn session_for(&self, chat_id: i64) -> String {
         let key = format!("tg_session_{}", chat_id);
         if let Some(s) = crate::store::meta_get(&self.db, &key) {
+            self.remember_chat_session(chat_id, &s);
             return s;
         }
         let id =
             crate::store::create_session(&self.db, None, &format!("telegram {}", chat_id), "main");
-        crate::store::meta_set(&self.db, &key, &id);
+        self.remember_chat_session(chat_id, &id);
         id
     }
     fn new_session(&self, chat_id: i64) -> String {
         let id =
             crate::store::create_session(&self.db, None, &format!("telegram {}", chat_id), "main");
-        crate::store::meta_set(&self.db, &format!("tg_session_{}", chat_id), &id);
+        self.remember_chat_session(chat_id, &id);
         id
     }
     fn reply(&self, chat_id: i64, text: &str) {
@@ -1345,7 +1419,7 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
             home: paths.home.clone(),
         },
         running: Arc::new(Mutex::new(HashMap::new())),
-        over: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        over: UserOver::default(),
     };
 
     // Poll TIDAK memblokir pemrosesan dan sebaliknya: dispatcher thread
@@ -2281,8 +2355,8 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) -> bool {
                     if stop_approve.load(Ordering::SeqCst) {
                         return false;
                     }
-                    if over_approve.lock().unwrap().contains(&chat_id) {
-                        return true; // /over aktif di chat ini: tanpa minta izin
+                    if over_approve.active(user_id) {
+                        return true; // /over aktif untuk user ini: tanpa minta izin
                     }
                     // Jalur publik yang sama untuk semua pemanggil approval
                     // (token terlarut segar dari secrets, bukan salinan lama).
@@ -2447,7 +2521,7 @@ fn maybe_edit(
 const HELP: &str = "Perintah:\n\
 /new — sesi baru\n\
 /session [awalan-id] — daftar sesi / pindah sesi\n\
-/over — tanpa minta izin selama aktif di chat ini; /over off mematikan\n\
+/over — tanpa minta izin selama aktif untuk user kamu; /over off mematikan\n\
 /learn — pelajari tugas terakhir (promosi hanya bila eval lulus)\n\
 /browser resume — lanjutkan browser sesudah handoff manusia\n\
 /model [nama|list] — lihat/pilih model; list = model tersedia di provider\n\
@@ -2469,7 +2543,7 @@ Kirim teks, foto, file, atau voice note untuk memberi tugas.";
 fn cmd_session(gw: &Gateway, chat_id: i64, arg: &str) {
     if arg.is_empty() {
         let active = gw.session_for(chat_id);
-        let sessions = crate::store::list_sessions(&gw.db, 20);
+        let sessions = crate::store::list_sessions_among(&gw.db, &gw.chat_sessions(chat_id));
         let mut out = String::from("Sesi:\n");
         for s in &sessions {
             let id = s["id"].as_str().unwrap_or("");
@@ -2484,9 +2558,9 @@ fn cmd_session(gw: &Gateway, chat_id: i64, arg: &str) {
         gw.reply(chat_id, &out);
         return;
     }
-    match crate::store::resolve_session_prefix(&gw.db, arg) {
+    match crate::store::resolve_session_prefix_among(&gw.db, arg, &gw.chat_sessions(chat_id)) {
         Ok(id) => {
-            crate::store::meta_set(&gw.db, &format!("tg_session_{}", chat_id), &id);
+            gw.remember_chat_session(chat_id, &id);
             gw.reply(
                 chat_id,
                 &format!("Pindah ke sesi {}.", &id[..id.len().min(24)]),
@@ -2518,9 +2592,24 @@ fn cmd_learn(gw: &Gateway, chat_id: i64) {
             let paths = Paths {
                 home: gw.paths.home.clone(),
             };
+            let gw_done = gw.clone();
             std::thread::spawn(move || {
                 let secrets = Secrets::load(&paths);
-                let _ = crate::learning::process_queued_reflections(&cfg, &secrets, &db, &paths, 3);
+                let result =
+                    crate::learning::process_queued_reflections(&cfg, &secrets, &db, &paths, 3);
+                // Hasil diberitahukan di chat ini, bukan hanya notify.
+                // Notice durable yang dicatat prosesor diambil di sini
+                // agar tidak dobel di chat CLI.
+                let notices = crate::learning::drain_chat_notices(&db);
+                if notices.is_empty() {
+                    if let Some(notice) = crate::learning::chat_notice_for_result(&result) {
+                        gw_done.reply(chat_id, &notice);
+                    }
+                } else {
+                    for notice in notices {
+                        gw_done.reply(chat_id, &notice);
+                    }
+                }
             });
         }
         false => gw.reply(
@@ -2555,11 +2644,14 @@ fn handle_command(gw: &Gateway, chat_id: i64, user_id: i64, text: &str) {
         }
         "/over" => {
             if arg.eq_ignore_ascii_case("off") {
-                gw.over.lock().unwrap().remove(&chat_id);
-                gw.reply(chat_id, "/over mati: izin diminta lagi seperti biasa.");
+                gw.over.set(user_id, false);
+                gw.reply(
+                    chat_id,
+                    "/over mati untuk user kamu: izin diminta lagi seperti biasa.",
+                );
             } else {
-                gw.over.lock().unwrap().insert(chat_id);
-                gw.reply(chat_id, "⚡ /over AKTIF di chat ini: tanpa minta izin selama aktif (sesi saja, tidak permanen). Matikan: /over off");
+                gw.over.set(user_id, true);
+                gw.reply(chat_id, "⚡ /over AKTIF untuk user kamu: tanpa minta izin selama aktif (memori saja, tidak permanen, tidak berlaku untuk user lain). Matikan: /over off");
             }
         }
         "/session" => cmd_session(gw, chat_id, arg),
@@ -2567,7 +2659,9 @@ fn handle_command(gw: &Gateway, chat_id: i64, user_id: i64, text: &str) {
         "/browser" => {
             if arg.eq_ignore_ascii_case("resume") {
                 let session = gw.session_for(chat_id);
-                let r = crate::browser::human_resume(&format!("telegram:{}", session));
+                let r = crate::browser::human_resume(&crate::browser::owner_id(
+                    "telegram", chat_id, &session,
+                ));
                 gw.reply(chat_id, &r.output);
             } else {
                 gw.reply(chat_id, "Pakai: /browser resume");
@@ -2576,22 +2670,12 @@ fn handle_command(gw: &Gateway, chat_id: i64, user_id: i64, text: &str) {
         "/model" => cmd_model(gw, chat_id, arg),
         "/tts" => cmd_tts(gw, chat_id, arg),
         "/open" | "/buka" => cmd_open(gw, chat_id, arg),
-        "/status" => cmd_status(gw, chat_id),
+        "/status" => cmd_status(gw, chat_id, user_id),
         "/stop" => {
             let flag = gw.running.lock().unwrap().get(&chat_id).cloned();
             let running = flag.is_some();
             let (denied, cancelled) = apply_stop(&gw.db, chat_id, flag.as_ref());
-            if running || denied > 0 || cancelled > 0 {
-                gw.reply(
-                    chat_id,
-                    &format!(
-                        "🛑 Berhenti diminta: tugas diinterupsi di batas langkah berikutnya, {} persetujuan pending ditolak, {} antrean dibatalkan. Panggilan provider/tool yang sedang jalan tidak bisa diputus paksa.",
-                        denied, cancelled
-                    ),
-                );
-            } else {
-                gw.reply(chat_id, "Tidak ada tugas berjalan di chat ini.");
-            }
+            gw.reply(chat_id, &stop_reply(running, denied, cancelled));
         }
         "/retry" => match crate::store::meta_get(&gw.db, &format!("tg_last_goal_{}", chat_id)) {
             Some(goal) if !goal.is_empty() => enqueue_task(gw, chat_id, user_id, &goal),
@@ -2883,7 +2967,7 @@ fn cmd_open(gw: &Gateway, chat_id: i64, arg: &str) {
     }
 }
 
-fn cmd_status(gw: &Gateway, chat_id: i64) {
+fn cmd_status(gw: &Gateway, chat_id: i64, user_id: i64) {
     let (pending_inbox, pending_approvals, running_tasks) = {
         let conn = gw.db.lock().unwrap();
         let q = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
@@ -2903,7 +2987,7 @@ fn cmd_status(gw: &Gateway, chat_id: i64) {
         brain,
         if gw.is_running(chat_id) { "berjalan" } else { "tidak ada" },
         running_tasks, pending_inbox, pending_approvals,
-        if gw.over.lock().unwrap().contains(&chat_id) { "AKTIF" } else { "mati" },
+        if gw.over.active(user_id) { "AKTIF" } else { "mati" },
         if gw.cfg.skipped_sections().is_empty() { "-".into() } else { gw.cfg.skipped_sections().join(", ") }));
 }
 

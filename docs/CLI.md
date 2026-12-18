@@ -20,8 +20,8 @@ Semua error dicatat terstruktur — lihat [LOGGING.md](LOGGING.md).
 | `neko sessions` / `neko tasks` | Daftar sesi (session tree) dan tugas. |
 | `neko cron list|add|remove` | Jadwal cron/reminder. |
 | `neko skills list|show|test|approve <nama>` | Skill terpasang, isi, tes. Skill baru masuk review; aktif hanya sesudah `approve` manusia. |
-| `neko memory search|show|forget <kata> [--yes]` | Pencarian memori dan isi memori. Forget kosong ditolak; hapus massal butuh `--yes`. |
-| `neko mcp list|add|test|unfreeze <server>` | MCP server terpin hash dan tes koneksi. Freeze hanya cair lewat `unfreeze` manual sesudah definisi ditinjau. |
+| `neko memory search|show|forget <kata> [--yes]|approve-core` | Pencarian memori dan isi memori. Forget kosong ditolak; hapus massal (termasuk rantai supersedes) butuh `--yes`. File core yang hashnya berubah tidak dimuat sampai `approve-core` sesudah ditinjau. |
+| `neko mcp list|add|test|unfreeze <server> <hash>` | MCP server terpin hash dan tes koneksi. Freeze hanya cair lewat `unfreeze` manual dengan menyebut hash definisi yang sudah ditinjau. |
 | `neko browser status|doctor` | Status browser Obscura utama / Chromium kedua. |
 | `neko eval [suite]` | Jalankan eval regresi/safety/held-out. |
 | `neko backup [--out path] [--include-secrets] [--passphrase PASSPHRASE]` | Backup tar.gz (+manifest hash). Secret hanya ikut bila diminta eksplisit. |

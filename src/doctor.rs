@@ -29,6 +29,8 @@ const OPTIONAL_CHECKS: &[&str] = &[
     "android_termux",
     "phantom_process",
     "setup_skipped",
+    "dashboard_bind",
+    "gateway_flock",
     "logging",
     "workspace",
     "db_fts5",
@@ -57,6 +59,8 @@ pub fn check_label(name: &str) -> &str {
         "browser" => "Browser",
         "browser_deep" | "browser_obscura" | "browser_chromium" => "Binary browser",
         "setup_skipped" => "Bagian setup dilewati",
+        "dashboard_bind" => "Bind dashboard",
+        "gateway_flock" => "Gateway (flock)",
         "update" => "Update terverifikasi",
         "android_termux" => "Android/Termux",
         "battery" => "Baterai",
@@ -554,6 +558,55 @@ fn passive(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, c: &mut Chec
             "-",
             Value::Null,
         );
+    }
+    // dashboard bind nyata + gateway flock probe: bukan tebakan dari
+    // config/pid file.
+    {
+        let flock_held = crate::gateway_flock_held(paths);
+        if flock_held {
+            c.ok(
+                "gateway_flock",
+                "gateway jalan (flock gateway.lock dipegang)",
+                json!({"flock_held": true}),
+            );
+        } else {
+            c.add(
+                "gateway_flock",
+                "belum_diatur",
+                "gateway tidak jalan (flock bebas); cron/Telegram/dashboard tidak aktif",
+                "jalankan `neko gateway start`",
+                json!({"flock_held": false}),
+            );
+        }
+        let bind = crate::dashboard::bind_state(cfg.dashboard.port);
+        let dash_on = cfg.features.dashboard && cfg.dashboard.enabled;
+        let token_ok = secrets
+            .get(&cfg.dashboard.token_env)
+            .map(|t| t.len() >= 12)
+            .unwrap_or(false);
+        if dash_on && token_ok && flock_held && bind != "bound" {
+            c.add(
+                "dashboard_bind",
+                "rusak",
+                "dashboard aktif + gateway jalan tetapi port tidak terikat; dashboard belum jalan",
+                "periksa log gateway (bind gagal/port dipakai proses lain)",
+                json!({"bind": bind, "port": cfg.dashboard.port}),
+            );
+        } else if bind == "bound" {
+            c.ok(
+                "dashboard_bind",
+                "port dashboard terikat (dashboard mendengarkan)",
+                json!({"bind": bind, "port": cfg.dashboard.port}),
+            );
+        } else {
+            c.add(
+                "dashboard_bind",
+                "belum_diatur",
+                "port dashboard belum terikat (dashboard tidak jalan)",
+                "aktifkan dashboard + token, lalu `neko gateway restart`",
+                json!({"bind": bind, "port": cfg.dashboard.port, "enabled": dash_on}),
+            );
+        }
     }
     // logging
     if paths.logs().exists() {

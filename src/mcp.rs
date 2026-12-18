@@ -62,31 +62,74 @@ fn freeze_key(server: &str) -> String {
 fn hash_key(server: &str) -> String {
     format!("mcp_hash:{}", server)
 }
-/// Approval sesudah discover = persis allowed_tools config sekarang.
-/// Tool yang dicabut dari config ikut tercabut di DB (revocation),
-/// approval lama tidak hidup sendiri.
-pub fn approved_after_discover(_was_approved: bool, in_allowed_tools: bool) -> i64 {
-    if in_allowed_tools {
+/// Approval sesudah discover = persis allowed_tools config sekarang,
+/// KECUALI server frozen: discover saat frozen tidak pernah
+/// approved=1. Tool yang dicabut dari config ikut tercabut di DB
+/// (revocation), approval lama tidak hidup sendiri.
+pub fn approved_after_discover(_was_approved: bool, in_allowed_tools: bool, frozen: bool) -> i64 {
+    if in_allowed_tools && !frozen {
         1
     } else {
         0
     }
+}
+/// Bersihkan row tool yang hilang dari discover terakhir.
+pub fn prune_missing_tools(db: &Db, server: &str, present: &[String]) -> usize {
+    let conn = db.lock().unwrap();
+    let rows: Vec<String> = conn
+        .prepare("SELECT tool FROM mcp_tools WHERE server=?1")
+        .and_then(|mut stmt| {
+            stmt.query_map(rusqlite::params![server], |r| r.get::<_, String>(0))
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    let mut pruned = 0;
+    for tool in rows {
+        if !present.iter().any(|p| p == &tool)
+            && conn
+                .execute(
+                    "DELETE FROM mcp_tools WHERE server=?1 AND tool=?2",
+                    rusqlite::params![server, tool],
+                )
+                .unwrap_or(0)
+                == 1
+        {
+            pruned += 1;
+        }
+    }
+    pruned
 }
 /// Discover TIDAK mencairkan freeze sendiri, walau hash kembali cocok:
 /// unfreeze butuh tindakan manusia eksplisit sesudah meninjau definisi.
 pub fn discover_clears_freeze(_db: &Db, _server: &str, _hash: &str) -> bool {
     false
 }
-pub fn unfreeze(db: &Db, server: &str) -> Result<(), String> {
+/// Cairkan freeze hanya sesudah manusia meninjau definisi dan
+/// menyebut hash persis yang dibekukan. Hash yang ditinjau itulah
+/// yang di-pin; unfreeze tanpa review tidak mem-pin definisi apa pun
+/// yang kebetulan live pada discover berikutnya.
+pub fn unfreeze_reviewed(db: &Db, server: &str, reviewed_hash: &str) -> Result<(), String> {
+    let frozen_hash = store::meta_get(db, &freeze_key(server)).unwrap_or_default();
+    if frozen_hash.is_empty() {
+        return Err(format!("server MCP '{}' tidak sedang dibekukan", server));
+    }
+    if reviewed_hash.trim() != frozen_hash {
+        return Err(format!(
+            "unfreeze ditolak: tinjau definisi tool lalu sebut hash yang dibekukan persis ({}); hash yang diberikan tidak cocok",
+            frozen_hash
+        ));
+    }
+    store::meta_set(db, &hash_key(server), &frozen_hash);
     store::meta_set(db, &freeze_key(server), "");
-    // Hash dikenal direset agar discover berikutnya mem-pin definisi
-    // yang sudah ditinjau manusia, bukan definisi lama.
-    store::meta_set(db, &hash_key(server), "");
     LogRecord::new(
         "warn",
         "mcp",
         "MCP_UNFROZEN",
-        format!("server MCP '{}' dicairkan manual oleh manusia", server),
+        format!(
+            "server MCP '{}' dicairkan manual sesudah review hash {}",
+            server,
+            &frozen_hash[..12.min(frozen_hash.len())]
+        ),
     )
     .emit();
     Ok(())
@@ -621,6 +664,15 @@ pub fn discover(
                 rusqlite::params![server_name],
             );
         }
+        let present: Vec<String> = tools
+            .iter()
+            .filter_map(|t| {
+                t.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        prune_missing_tools(db, server_name, &present);
         LogRecord::new("error", "mcp", "MCP_TOOL_HASH_CHANGED",
             format!("definisi tool MCP '{}' berubah (hash {} -> {}); server dibekukan", server_name,
                 if known.is_empty() { &pinned } else { &known }, hash))
@@ -633,7 +685,9 @@ pub fn discover(
             "message": "definisi tool berubah dari pin; server dibekukan demi keamanan",
         }));
     }
-    // Store definitions; approval only via allowed_tools config.
+    // Store definitions; approval only via allowed_tools config,
+    // dan tidak pernah saat server frozen.
+    let frozen_now = is_frozen(db, server_name);
     {
         let conn = db.lock().unwrap();
         for t in &tools {
@@ -644,6 +698,7 @@ pub fn discover(
             let approved = approved_after_discover(
                 false,
                 server.allowed_tools.iter().any(|a| a == name || a == "*"),
+                frozen_now,
             );
             if let Err(e) = conn.execute(
                 "INSERT INTO mcp_tools(server,tool,definition,hash,approved) VALUES(?1,?2,?3,?4,?5)
@@ -662,8 +717,31 @@ pub fn discover(
             }
         }
     }
-    store::meta_set(db, &hash_key(server_name), &hash);
-    // Freeze hanya cair lewat unfreeze manual (neko mcp unfreeze).
+    // Tool yang hilang dari discover: row lama dibersihkan agar
+    // tidak bisa dipanggil dari definisi basi.
+    let present: Vec<String> = tools
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(|n| n.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    let pruned = prune_missing_tools(db, server_name, &present);
+    if pruned > 0 {
+        log_mcp(
+            "warn",
+            "MCP_TOOLS_PRUNED",
+            format!(
+                "MCP '{}': {} row tool hilang dibersihkan",
+                server_name, pruned
+            ),
+        );
+    }
+    if !frozen_now {
+        store::meta_set(db, &hash_key(server_name), &hash);
+    }
+    // Freeze hanya cair lewat unfreeze manual sesudah review hash.
     let frozen = is_frozen(db, server_name) && !discover_clears_freeze(db, server_name, &hash);
     log_mcp(
         "info",
@@ -679,7 +757,7 @@ pub fn discover(
         "server": server_name, "frozen": frozen, "hash": hash,
         "tools": tools.iter().map(|t| json!({
             "name": t.get("name"), "description": t.get("description"),
-            "approved": server.allowed_tools.iter().any(|a|
+            "approved": !frozen && server.allowed_tools.iter().any(|a|
                 Some(a.as_str()) == t.get("name").and_then(|n| n.as_str()) || a == "*"),
         })).collect::<Vec<_>>(),
     }))

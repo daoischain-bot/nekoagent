@@ -236,6 +236,22 @@ pub fn interrupt_requested() -> bool {
         })
         || INTERRUPT.load(Ordering::SeqCst)
 }
+/// Flag interupsi tugas berjalan di thread ini (untuk diwarisi
+/// subagent, termasuk yang jalan di thread lain).
+pub fn current_interrupt_flag() -> Option<std::sync::Arc<AtomicBool>> {
+    CURRENT_INTERRUPT.with(|c| c.borrow().clone())
+}
+/// Pasang flag interupsi warisan parent di thread ini; kembalikan
+/// flag sebelumnya untuk dipulihkan dengan clear_adopted_interrupt.
+/// Dipakai jalur subagent thread lain + test regresi.
+#[allow(dead_code)]
+pub fn adopt_interrupt(flag: std::sync::Arc<AtomicBool>) -> Option<std::sync::Arc<AtomicBool>> {
+    set_current_interrupt(Some(flag))
+}
+#[allow(dead_code)]
+pub fn clear_adopted_interrupt(prev: Option<std::sync::Arc<AtomicBool>>) {
+    clear_current_interrupt(prev);
+}
 fn set_current_interrupt(
     flag: Option<std::sync::Arc<AtomicBool>>,
 ) -> Option<std::sync::Arc<AtomicBool>> {
@@ -292,13 +308,14 @@ Skills available (load with skill_load when relevant):
         if learned.is_empty() { String::new() } else { format!("\nLearned prompt patches (eval-proven, subordinate to rules above):\n{}", learned) })
 }
 
-fn build_messages(
+pub(crate) fn build_messages(
     cfg: &Config,
     paths: &Paths,
     db: &Db,
     ctx: &Ctx,
     session: &str,
     goal: &str,
+    goal_node_id: Option<&str>,
 ) -> Vec<ChatMessage> {
     let mut msgs = vec![ChatMessage::system(system_prompt(cfg, paths, db, ctx))];
     // relevant memory
@@ -320,6 +337,12 @@ fn build_messages(
         msgs.push(m);
     }
     for node in store::session_nodes(db, session, 60) {
+        // Dedup hanya node goal turn ini (identitas node), bukan teks
+        // goal yang sama dari turn/hari sebelumnya: goal lama tetap
+        // masuk riwayat, goal turn ini ditambah sekali di ekor.
+        if goal_node_id.is_some() && node.get("id").and_then(|v| v.as_str()) == goal_node_id {
+            continue;
+        }
         let kind = node.get("kind").and_then(|k| k.as_str()).unwrap_or("");
         let content = node
             .get("content")
@@ -349,15 +372,9 @@ fn build_messages(
         m.opaque = opaque;
         msgs.push(m);
     }
-    // Goal tidak dobel: node user goal ini sudah ditambah sebelum
-    // build_messages; hanya push bila belum ada di ekor sesi.
-    let already = msgs
-        .last()
-        .map(|m| m.role == Role::User && m.content == goal)
-        .unwrap_or(false);
-    if !already {
-        msgs.push(ChatMessage::user(goal.to_string()));
-    }
+    // Goal turn ini selalu masuk tepat sekali di ekor (node-nya
+    // sendiri dilewati di riwayat di atas).
+    msgs.push(ChatMessage::user(goal.to_string()));
     msgs
 }
 
@@ -520,7 +537,8 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
         external_interrupt: _,
     } = req;
     store::task_update(db, task_id, "running", Some(0), None, None);
-    store::add_node(db, session_id, None, "user", goal, "user_instruction", None);
+    let goal_node_id =
+        store::add_node(db, session_id, None, "user", goal, "user_instruction", None);
     store::event(
         db,
         Some(session_id),
@@ -595,7 +613,7 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
         telegram_chat_id,
         depth: SCOPED_DEPTH.with(|d| d.get()),
     };
-    let mut msgs = build_messages(cfg, paths, db, &ctx, session_id, goal);
+    let mut msgs = build_messages(cfg, paths, db, &ctx, session_id, goal, Some(&goal_node_id));
     let tool_defs = crate::tools::tool_defs(cfg, &ctx);
     let profiles: Vec<ProviderProfile> = {
         let mut v = vec![];
@@ -1070,7 +1088,9 @@ pub fn delegate(req: Delegate<'_>) -> ToolResult {
         channel: "subagent",
         telegram_chat_id: parent.approval_chat_id().unwrap_or(0),
         cb: &mut cb,
-        external_interrupt: None,
+        // Subagent mewarisi flag interupsi parent: /stop/Ctrl-C
+        // memutus subagent juga, bukan hanya tugas induk.
+        external_interrupt: current_interrupt_flag(),
     });
     SCOPED_TOOLS.with(|t| *t.borrow_mut() = prev_tools);
     SCOPED_DEPTH.with(|d| d.set(prev_depth));

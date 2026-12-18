@@ -37,6 +37,19 @@ pub fn theme_by_name(name: &str) -> Theme {
     }
 }
 static THEME: OnceLock<Theme> = OnceLock::new();
+/// SIGWINCH: handler sinyal hanya menyetel flag ini (async-signal-safe);
+/// editor/picker/alt-screen menggambar ulang pada geometri baru.
+static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
+pub fn note_resize() {
+    RESIZE_PENDING.store(true, Ordering::SeqCst);
+}
+pub fn take_resize() -> bool {
+    RESIZE_PENDING.swap(false, Ordering::SeqCst)
+}
+#[allow(dead_code)] // probe flag untuk pemanggil non-editor
+pub fn resize_pending() -> bool {
+    RESIZE_PENDING.load(Ordering::SeqCst)
+}
 pub fn set_theme(name: &str) {
     let _ = THEME.set(theme_by_name(name));
 }
@@ -974,6 +987,8 @@ pub struct LineEditor {
     pub history: Vec<String>,
     ctrl_c_armed: bool,
     pub alt_screen: bool,
+    /// Statusline terakhir (untuk digambar ulang saat SIGWINCH).
+    pub status: String,
 }
 
 /// Aksi Ctrl-C di editor: pertama membatalkan baris / mengosongkan,
@@ -1024,6 +1039,7 @@ impl LineEditor {
             history,
             ctrl_c_armed: false,
             alt_screen: false,
+            status: String::new(),
         }
     }
     fn save_history(&self) {
@@ -1123,6 +1139,18 @@ impl LineEditor {
                 self.ctrl_c_armed = false;
             }
             let paste_just_ended = ev == Key::PasteEnd;
+            if ev == Key::Resize {
+                // Geometri berubah: gambar ulang frame alt-screen +
+                // statusline + prompt pada ukuran baru, buffer utuh.
+                if self.alt_screen {
+                    let (_, rows) = term_size();
+                    print!("{}", resize_frame(rows, &self.status, prompt_str));
+                    let _ = std::io::stdout().flush();
+                }
+                prev_rows = 1;
+                redraw(&buf, cursor, &mut prev_rows);
+                continue;
+            }
             match ev {
                 Key::Enter if !paste => {
                     print!("\r\n");
@@ -1244,7 +1272,7 @@ impl LineEditor {
                         hist_idx = None;
                     }
                 }
-                Key::Escape | Key::Unknown => {}
+                Key::Escape | Key::Unknown | Key::Resize => {}
             }
             if should_redraw(paste, paste_just_ended, stdin_ready(0)) {
                 redraw(&buf, cursor, &mut prev_rows);
@@ -1577,6 +1605,7 @@ enum Key {
     CtrlW,
     PasteStart,
     PasteEnd,
+    Resize,
     Escape,
     Char(char),
     Unknown,
@@ -1584,7 +1613,13 @@ enum Key {
 fn read_key(lock: &mut impl Read) -> Option<Key> {
     let mut b = [0u8; 1];
     match lock.read(&mut b) {
-        Ok(0) | Err(_) => return None,
+        Ok(0) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            // SIGWINCH (tanpa SA_RESTART) memutus read: bukan EOF.
+            let _ = take_resize();
+            return Some(Key::Resize);
+        }
+        Err(_) => return None,
         Ok(_) => {}
     }
     Some(match b[0] {
@@ -1820,6 +1855,10 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
         let _ = std::io::stdout().flush();
         prev_lines = 2 + hits.len().clamp(1, 8);
         let ev = read_key(&mut lock)?;
+        if ev == Key::Resize {
+            prev_lines = 1;
+            continue;
+        }
         match ev {
             Key::Enter => {
                 if let Some(&mi) = hits.get(sel) {
@@ -1866,6 +1905,11 @@ pub fn read_line_from(r: &mut impl Read) -> Option<String> {
                     break;
                 }
                 buf.push(b[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                // SIGWINCH di tengah baris bukan EOF: lanjut membaca.
+                let _ = take_resize();
+                continue;
             }
             Err(_) => {
                 if buf.is_empty() {
@@ -2015,6 +2059,22 @@ pub fn alt_screen_enter(rows: usize) -> String {
         rows - 4
     )
 }
+/// Frame sesudah SIGWINCH: scroll region + garis atas + pemisah +
+/// prompt + statusline digambar ulang pada geometri baru tanpa
+/// menghapus isi area chat (hanya baris tetap yang ditulis ulang).
+pub fn resize_frame(rows: usize, status: &str, prompt_str: &str) -> String {
+    let rows = rows.max(8);
+    let w = term_width();
+    let title = " NEKO AGENT ";
+    let dashes = w.saturating_sub(visible_len(title) + 2);
+    let top = format!("──{}{}", title, "─".repeat(dashes));
+    format!(
+        "\x1b[2;{}r\x1b[1;1H\x1b[K{}{}",
+        rows - 4,
+        gray(&ellipsize(&top, w)),
+        draw_prompt_statusline(rows, prompt_str, status)
+    ) + &format!("\x1b[{};1H", rows - 2)
+}
 pub fn alt_screen_exit() -> String {
     // reset scroll region, keluar alternate screen: riwayat shell kembali
     "\x1b[r\x1b[?1049l".to_string()
@@ -2073,6 +2133,16 @@ impl AltScreen {
             print!("\x1b[{};1H", rows.max(8) - 4);
             let _ = std::io::stdout().flush();
         }
+    }
+    /// Gambar ulang frame bila SIGWINCH tercatat; true bila digambar.
+    pub fn redraw_if_resized(&self, prompt_str: &str, status: &str) -> bool {
+        if self.active && take_resize() {
+            let (_, rows) = term_size();
+            print!("{}", resize_frame(rows, status, prompt_str));
+            let _ = std::io::stdout().flush();
+            return true;
+        }
+        false
     }
     pub fn draw(&self, prompt_str: &str, status: &str) {
         if self.active {

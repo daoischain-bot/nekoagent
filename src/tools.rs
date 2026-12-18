@@ -1909,11 +1909,34 @@ pub(crate) fn analyze_bash(cmd: &str) -> BashAnalysis {
         })) || (cmd_base == "find"
             && words.iter().skip(1).any(|w| !w.starts_with('-')));
         let git_diff = cmd_base == "git" && words.iter().any(|w| w == "diff");
-        if expansion || glob || sweep || git_diff {
+        // jq/diff/sort membaca file luar workspace tanpa prompt dulu:
+        // wajib prompt kecuali /over (gerbang approval yang sama).
+        let outside_file = matches!(cmd_base.as_str(), "jq" | "diff" | "sort")
+            && words.iter().skip(1).any(|w| {
+                outsideish(w)
+                    || w.split_once('=')
+                        .map(|(_, v)| outsideish(v))
+                        .unwrap_or(false)
+            });
+        // sort -o/--output menulis file: wajib prompt juga lokal.
+        let sort_output = cmd_base == "sort"
+            && words.iter().skip(1).any(|w| {
+                w == "-o" || w.starts_with("--output") || (w.starts_with("-o") && w.len() > 2)
+            });
+        // awk ENVIRON membaca environment proses (bisa berisi secret).
+        let awk_environ = matches!(cmd_base.as_str(), "awk" | "gawk" | "mawk" | "nawk")
+            && words.iter().any(|w| w.contains("ENVIRON"));
+        if expansion || glob || sweep || git_diff || outside_file || awk_environ || sort_output {
             out.needs_prompt = true;
             if out.prompt_reason.is_empty() {
                 out.prompt_reason = if git_diff {
                     "git diff"
+                } else if awk_environ {
+                    "awk ENVIRON"
+                } else if sort_output {
+                    "sort menulis file keluaran"
+                } else if outside_file {
+                    "file di luar workspace"
                 } else if expansion {
                     "ekspansi shell"
                 } else if glob {
@@ -4089,7 +4112,7 @@ fn dispatch(
                 &paths,
                 args,
                 approve,
-                &format!("{}:{}", ctx.channel, ctx.session_id),
+                &crate::browser::owner_id(&ctx.channel, ctx.telegram_chat_id, &ctx.session_id),
             )
         }
         "delegate" => {

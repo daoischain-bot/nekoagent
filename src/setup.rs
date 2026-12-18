@@ -59,6 +59,12 @@ impl StepOutcome {
         }
     }
 }
+/// Langkah provider hanya Done bila probe terbukti jalan
+/// (tool-calling supported). Key tersimpan / fetch model berhasil
+/// saja bukan bukti: probe gagal = belum Done.
+pub fn provider_step_done(_has_key: bool, _fetch_ok: bool, probe_ok: bool) -> bool {
+    probe_ok
+}
 fn provider_complete(cfg: &Config, secrets: &Secrets) -> bool {
     cfg.provider_for_role("brain")
         .map(|p| secrets.get(&p.api_key_env).is_some())
@@ -255,19 +261,19 @@ fn step_provider(
         }
     }
     cfg.providers[0] = p;
-    // Provider lokal tanpa key yang fetch/probe-nya terbukti jalan = Done;
-    // tanpa key dan tanpa bukti jalan = Failed jujur.
-    if api_key.is_none() && !fetch_ok && !probe_ok {
+    // Probe gagal/belum terbukti = bukan Done, walau key tersimpan
+    // dan fetch model berhasil. Model tetap tersimpan sebagian.
+    if provider_step_done(api_key.is_some(), fetch_ok, probe_ok) {
+        StepOutcome::Done
+    } else {
         println!(
             "{}",
             crate::ui::notify_warn(
-                "API key belum diisi dan provider belum terbukti jalan; model tersimpan sebagian.",
+                "Provider tersimpan sebagian, belum terbukti jalan (probe gagal); langkah provider belum selesai.",
                 None
             )
         );
-        StepOutcome::Failed("api key belum diisi".into())
-    } else {
-        StepOutcome::Done
+        StepOutcome::Failed("probe provider gagal/belum terbukti".into())
     }
 }
 

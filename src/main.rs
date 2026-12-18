@@ -20,6 +20,8 @@ mod types;
 mod ui;
 mod util;
 #[cfg(test)]
+mod v141_tests;
+#[cfg(test)]
 mod v14_tests;
 
 use serde_json::{json, Value};
@@ -91,6 +93,30 @@ pub fn dashboard_status_line(gateway_running: bool, token_ok: bool, url: &str) -
         );
     }
     url.to_string()
+}
+/// Probe flock gateway nyata: true bila gateway.lock dipegang proses
+/// lain (gateway jalan), bukan sekadar pid file basi.
+pub fn gateway_flock_held(paths: &Paths) -> bool {
+    match try_gateway_lock(&paths.home.join("gateway.lock")) {
+        Ok(_file) => false, // berhasil mengambil = tidak ada gateway
+        Err(_) => true,
+    }
+}
+/// Status line dashboard dengan bind nyata: gateway jalan + token ada
+/// tapi port tidak terikat = dashboard belum jalan, bukan URL polos.
+pub fn dashboard_status_line_bound(
+    gateway_running: bool,
+    token_ok: bool,
+    url: &str,
+    bound: bool,
+) -> String {
+    if token_ok && gateway_running && !bound {
+        return format!(
+            "{} (port belum terikat — dashboard belum jalan; cek log gateway)",
+            url
+        );
+    }
+    dashboard_status_line(gateway_running, token_ok, url)
 }
 /// Pisahkan model tersimpan dari terbukti jalan.
 /// (saved, proven, pesan)
@@ -296,6 +322,10 @@ fn reset_ctrl_c_count() {
 }
 extern "C" fn on_signal(sig: i32) {
     // Async-signal-safe operations only.
+    if sig == libc::SIGWINCH {
+        ui::note_resize();
+        return;
+    }
     let before = if sig == libc::SIGINT {
         CTRL_C_COUNT.fetch_add(1, Ordering::SeqCst)
     } else {
@@ -324,6 +354,9 @@ fn install_signal_handlers() {
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        // SIGWINCH tanpa SA_RESTART: read editor terputus (EINTR),
+        // editor menggambar ulang pada geometri baru.
+        libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
     }
 }
 
@@ -892,6 +925,16 @@ fn cmd_dashboard(app: &App, args: &[String]) -> i32 {
                 return 2;
             }
             println!("Dashboard: {}", ui::cyan(&url));
+            if gateway_running(&app.paths)
+                && dashboard::bind_state(app.cfg.dashboard.port) != "bound"
+            {
+                println!(
+                    "{}",
+                    ui::amber(
+                        "Port dashboard belum terikat — dashboard belum jalan; cek log gateway."
+                    )
+                );
+            }
             if !gateway_running(&app.paths) {
                 println!(
                     "{}",
@@ -971,7 +1014,12 @@ fn cmd_status(app: &App) -> i32 {
         list_row(
             "•",
             "Dashboard",
-            &dashboard_status_line(running, dashboard_token_ok(app), &url),
+            &dashboard_status_line_bound(
+                running,
+                dashboard_token_ok(app),
+                &url,
+                dashboard::bind_state(app.cfg.dashboard.port) == "bound",
+            ),
         );
     }
     let unknown = store::unknown_intents(&app.db);
@@ -1407,7 +1455,8 @@ fn gateway_alive(pid: i32) -> bool {
     }
 }
 fn gateway_running(paths: &Paths) -> bool {
-    gateway_pid(paths).map(gateway_alive).unwrap_or(false)
+    // Flock adalah kebenaran singleton; pid file bisa basi/daur ulang.
+    gateway_flock_held(paths)
 }
 fn dashboard_token_ok(app: &App) -> bool {
     app.secrets
@@ -1623,7 +1672,16 @@ fn cmd_gateway(app: &mut App, args: &[String]) -> i32 {
             );
             if let Some(url) = app.cfg.dashboard_url() {
                 if dashboard_token_ok(app) {
-                    list_row("•", "Dashboard", &url);
+                    list_row(
+                        "•",
+                        "Dashboard",
+                        &dashboard_status_line_bound(
+                            running,
+                            true,
+                            &url,
+                            dashboard::bind_state(app.cfg.dashboard.port) == "bound",
+                        ),
+                    );
                 } else {
                     list_row("•", "Dashboard", "aktif, token belum diatur — belum jalan");
                 }
@@ -2270,6 +2328,20 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
             }
             0
         }
+        Some("approve-core") => match memory::approve_core(&app.db, &app.paths) {
+            Ok(n) => {
+                println!(
+                    "{} {} file memori inti disetujui (hash ter-pin).",
+                    ui::green("✓"),
+                    n
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("Gagal menyetujui memori inti: {}", e);
+                2
+            }
+        },
         Some("forget") => {
             let yes = args.iter().any(|a| a == "--yes" || a == "-y");
             let q = args[1..]
@@ -2299,7 +2371,7 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
             0
         }
         _ => {
-            eprintln!("Pakai: neko memory search|show|forget");
+            eprintln!("Pakai: neko memory search|show|forget|approve-core");
             2
         }
     }
@@ -2357,10 +2429,10 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
             }
             0
         }
-        Some("unfreeze") => match args.get(1) {
-            Some(name) => match mcp::unfreeze(&app.db, name) {
+        Some("unfreeze") => match (args.get(1), args.get(2)) {
+            (Some(name), Some(hash)) => match mcp::unfreeze_reviewed(&app.db, name, hash) {
                 Ok(()) => {
-                    println!("{} Server MCP '{}' dicairkan manual. Discover berikutnya mem-pin definisi yang sudah ditinjau.", ui::green("✓"), name);
+                    println!("{} Server MCP '{}' dicairkan; hash yang ditinjau ter-pin. Jalankan discover untuk menyetujui tool lagi.", ui::green("✓"), name);
                     0
                 }
                 Err(e) => {
@@ -2368,8 +2440,8 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
                     2
                 }
             },
-            None => {
-                eprintln!("Pakai: neko mcp unfreeze <server>");
+            _ => {
+                eprintln!("Pakai: neko mcp unfreeze <server> <hash-definisi-yang-sudah-ditinjau>");
                 2
             }
         },
@@ -3206,8 +3278,16 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 over.active(),
                 w,
             );
-            alt.draw("", &status);
+            editor.status = status.clone();
+            if !alt.redraw_if_resized("", &status) {
+                alt.draw("", &status);
+            }
             alt.goto_prompt();
+        }
+        // Hasil learning latar diberitahukan di chat (bukan hanya
+        // notifikasi): antrean notice durable diambil sekali di sini.
+        for notice in learning::drain_chat_notices(&app.db) {
+            println!("{}", ui::gray(&notice));
         }
         let line = match editor.read_line(&ui::prompt()) {
             Some(l) => l,
@@ -3266,7 +3346,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 "learn" => println!("{}", queue_learn_now(app, &session)),
                 "browser" => {
                     if parts.get(1).map(|a| a.trim().eq_ignore_ascii_case("resume")).unwrap_or(false) {
-                        let r = browser::human_resume(&format!("cli:{}", session));
+                        let r = browser::human_resume(&browser::owner_id("cli", 0, &session));
                         println!("{}", r.output);
                     } else {
                         println!("Pakai: /browser resume");

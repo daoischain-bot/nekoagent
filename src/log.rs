@@ -228,6 +228,33 @@ pub fn redact(s: &str) -> String {
     out = redact_patterns(&out);
     out
 }
+/// Redaksi khusus teks goal (dashboard/log/DB tugas): redaksi biasa
+/// plus token polos mirip secret (campuran huruf+angka panjang tanpa
+/// konteks kunci, mis. "pakai abc123def456ghi789"). Kata biasa tanpa
+/// angka tidak disentuh.
+pub fn redact_goal(s: &str) -> String {
+    let base = redact(s);
+    let mut out = String::with_capacity(base.len());
+    for token in base.split_inclusive(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+    }) {
+        let t = token.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+        });
+        let plain_secret = t.len() >= 12
+            && t.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/' | '=' | '.')
+            })
+            && t.chars().any(|c| c.is_ascii_digit())
+            && t.chars().any(|c| c.is_ascii_alphabetic());
+        if plain_secret && !t.starts_with("[REDACTED]") {
+            out.push_str(&token.replace(t, "[REDACTED]"));
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
 /// Keys whose value is always a secret, in `key=value`, `key: value`,
 /// `"key": "value"`, `--key value`, and URL query (`?api_key=...&x=1`) forms.
 const SECRET_KEYS: &[&str] = &[
@@ -263,6 +290,13 @@ const LINE_VALUE_KEYS: &[&str] = &[
     "proxy-authorization",
     "cookie",
     "set-cookie",
+    // Passphrase/password/goal ber-spasi: nilai sampai akhir baris,
+    // bukan hanya kata pertama ("passphrase: kata sandi panjang").
+    "passphrase",
+    "pass_phrase",
+    "password",
+    "passwd",
+    "goal",
 ];
 
 fn is_value_delim(c: char) -> bool {

@@ -3,6 +3,49 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.4.1] - 2026-12-19
+
+### Diperbaiki
+
+- Skill status review tidak lagi aktif sendiri pada discover kedua
+  atau saat hash kembali ke pin; hanya `neko skills approve`
+  eksplisit yang mengaktifkan.
+- `/over` Telegram per user (bukan per chat) dan `/session`
+  Telegram hanya menampilkan/memindah sesi chat itu.
+- TUI menangani SIGWINCH: editor, picker, dan frame alternate
+  screen/statusline digambar ulang pada geometri baru.
+- Hasil learning diberitahukan di chat (CLI dan Telegram), bukan
+  hanya lewat notifikasi daemon.
+- candidate_code mengecualikan id_rsa/.ssh/token.json/auth.json
+  dan artifacts; repo_path kosong tidak menyalin dirinya rekursif.
+- Restore gagal dan rollback bila netralisasi DB arsip gagal, dan
+  restore mengambil gateway flock (gateway harus berhenti dulu).
+- Bash jq/diff/sort file di luar workspace, sort -o, dan awk
+  ENVIRON wajib prompt kecuali /over.
+- Browser status owner-gated; owner stabil per manusia/chat
+  sehingga pemilik asli sesudah /new tetap bisa human resume.
+- Interrupt diwarisi subagent termasuk thread lain; pesan /stop
+  Telegram jujur soal batas interupsi.
+- Setup provider hanya Done bila probe terbukti jalan; probe gagal
+  bukan Done walau key tersimpan dan fetch model berhasil.
+- Redaksi passphrase ber-spasi sampai akhir baris dan secret polos
+  pada goal dashboard/log.
+- Memory search scope precedence eksplisit; file core yang hashnya
+  berubah tidak dimuat sampai `neko memory approve-core`.
+- Goal dedup hanya node turn yang sama; goal sama di kemudian hari
+  tetap masuk riwayat.
+- MCP discover saat frozen tidak memberi approved=1, unfreeze
+  wajib menyebut hash definisi yang sudah ditinjau
+  (`neko mcp unfreeze <server> <hash>`), row tool yang hilang
+  dibersihkan.
+- Scheduler queue memakai lease renewer, cron run-late runs>1 satu
+  renewer untuk semua run, finish cron/queue memeriksa pemilik
+  claim.
+- Doctor/status memeriksa bind dashboard nyata dan gateway flock;
+  error tugas di dashboard diredaksi.
+- Forget menghitung rantai supersedes untuk konfirmasi massal dan
+  meng-escape LIKE `_`/`%`.
+
 ## [1.4.0] - 2026-12-19
 
 ### Ditambah

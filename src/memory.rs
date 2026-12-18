@@ -323,7 +323,7 @@ pub fn search(db: &Db, query: &str, limit: usize) -> Vec<Value> {
     }
     let where_clause = tokens
         .iter()
-        .map(|_| "lower(m.content) LIKE ?")
+        .map(|_| "lower(m.content) LIKE ? ESCAPE '\\'")
         .collect::<Vec<_>>()
         .join(" AND ");
     let sql = format!(
@@ -332,7 +332,7 @@ pub fn search(db: &Db, query: &str, limit: usize) -> Vec<Value> {
         COLS, where_clause, util::now_ms(), limit);
     let pats: Vec<String> = tokens
         .iter()
-        .map(|t| format!("%{}%", t.replace('%', "").replace('_', "\\_")))
+        .map(|t| format!("%{}%", like_escape(t)))
         .collect();
     let prepared = conn.prepare(&sql);
     match prepared {
@@ -363,17 +363,31 @@ pub fn search(db: &Db, query: &str, limit: usize) -> Vec<Value> {
     }
 }
 
-/// Search dengan scope owner: hanya memori milik owner ini, user, atau
-/// global/agent bersama. Memori owner lain tidak bocor lintas sesi.
+/// Presedensi scope memori (eksplisit, bukan operator precedence):
+/// 1. scope global = bersama untuk semua owner;
+/// 2. owner sama persis dengan peminta;
+/// 3. peminta main boleh membaca milik user/jack/agent/main/kosong.
+///
+/// Selain itu ditolak: memori private/user owner lain tidak bocor.
+pub fn scope_allowed(scope: &str, owner: &str, requester: &str) -> bool {
+    if scope == "global" {
+        return true;
+    }
+    if !owner.is_empty() && owner == requester {
+        return true;
+    }
+    requester == "main" && matches!(owner, "" | "user" | "jack" | "agent" | "main")
+}
+/// Search dengan scope owner sesuai scope_allowed.
 pub fn search_scoped(db: &Db, query: &str, limit: usize, owner: &str) -> Vec<Value> {
     search(db, query, limit.saturating_mul(4).max(limit))
         .into_iter()
         .filter(|h| {
-            let o = h["owner"].as_str().unwrap_or("");
-            o.is_empty()
-                || o == owner
-                || matches!(o, "user" | "jack" | "agent" | "main")
-                    && (owner == "main" || o != "main" || h["scope"].as_str() == Some("global"))
+            scope_allowed(
+                h["scope"].as_str().unwrap_or(""),
+                h["owner"].as_str().unwrap_or(""),
+                owner,
+            )
         })
         .take(limit)
         .collect()
@@ -392,18 +406,23 @@ pub fn core_blocks(db: &Db, paths: &Paths, cfg: &Config) -> String {
             Ok(text) => {
                 let hash = util::sha256_hex(text.as_bytes());
                 let key = format!("core_hash:{}", name);
+                let mut blocked = false;
                 match crate::store::meta_get(db, &key) {
                     Some(prev) if prev != hash => {
+                        // Hash berubah: file TIDAK dimuat dan hash pin
+                        // TIDAK diperbarui diam-diam. Manusia meninjau
+                        // lalu `neko memory approve-core`.
+                        blocked = true;
                         LogRecord::new("warn", "memory", "MEMORY_CORE_CHANGED",
-                            format!("{} berubah sejak terakhir dimuat; periksa bila bukan suntingan sendiri", name))
+                            format!("{} berubah dari hash ter-pin; tidak dimuat sampai disetujui (neko memory approve-core)", name))
                             .field("file", name).field("old_hash", &prev[..12.min(prev.len())])
-                            .field("new_hash", &hash[..12]).emit();
-                        crate::store::meta_set(db, &key, &hash);
+                            .field("new_hash", &hash[..12])
+                            .hint("tinjau isi file, lalu neko memory approve-core").emit();
                     }
                     None => crate::store::meta_set(db, &key, &hash),
                     _ => {}
                 }
-                if !text.trim().is_empty() {
+                if !blocked && !text.trim().is_empty() {
                     out.push_str(&format!(
                         "\n## {}\n{}\n",
                         name,
@@ -467,6 +486,33 @@ pub fn core_blocks(db: &Db, paths: &Paths, cfg: &Config) -> String {
     truncate_chars(out.trim(), max)
 }
 
+/// Setujui isi file memori inti sekarang secara eksplisit (manusia):
+/// pin hash SOUL.md/USER.md/MEMORY.md yang ada. Satu-satunya jalan
+/// file core yang berubah dimuat lagi.
+pub fn approve_core(db: &Db, paths: &Paths) -> Result<usize, String> {
+    let mut n = 0;
+    for name in ["SOUL.md", "USER.md", "MEMORY.md"] {
+        let path = paths.home.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let hash = util::sha256_hex(text.as_bytes());
+                crate::store::meta_set(db, &format!("core_hash:{}", name), &hash);
+                n += 1;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("gagal membaca {}: {}", name, e)),
+        }
+    }
+    LogRecord::new(
+        "warn",
+        "memory",
+        "MEMORY_CORE_APPROVED",
+        format!("{} file memori inti disetujui manusia, hash ter-pin", n),
+    )
+    .emit();
+    Ok(n)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -497,55 +543,87 @@ pub fn forget_guarded(db: &Db, id_or_query: &str, confirmed: bool) -> Value {
     }
     json!({"deleted": forget_inner(db, id_or_query), "needs_confirmation": false, "matches": matches})
 }
-fn forget_candidates(db: &Db, id_or_query: &str) -> usize {
-    let conn = db.lock().unwrap();
-    let by_id: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memory WHERE id=?1 AND status='active'",
-            params![id_or_query],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if by_id > 0 {
-        return by_id as usize;
-    }
-    let pat = format!("%{}%", id_or_query.to_lowercase().replace('%', ""));
-    conn.query_row(
-        "SELECT COUNT(*) FROM memory WHERE status='active' AND lower(content) LIKE ?1",
-        params![pat],
-        |r| r.get::<_, i64>(0),
-    )
-    .unwrap_or(0) as usize
+/// Escape pola LIKE: %, _, dan \ literal (ESCAPE '\' di SQL).
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
-fn forget_inner(db: &Db, id_or_query: &str) -> usize {
-    let conn = db.lock().unwrap();
-    let mut seeds: Vec<String> = vec![];
-    let by_id: Option<String> = conn
-        .query_row(
-            "SELECT id FROM memory WHERE id=?1",
-            params![id_or_query],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(id) = by_id {
-        seeds.push(id);
-    } else {
-        let pat = format!("%{}%", id_or_query.to_lowercase().replace('%', ""));
-        match conn.prepare(
-            "SELECT id FROM memory WHERE status='active' AND lower(content) LIKE ?1 LIMIT 100",
-        ) {
-            Ok(mut stmt) => {
-                if let Ok(it) = stmt.query_map(params![pat], |r| r.get::<_, String>(0)) {
-                    seeds = it.filter_map(|r| r.ok()).collect();
-                }
-            }
-            Err(e) => log_err(
+/// Seed forget (id persis atau query LIKE ter-escape).
+fn forget_seeds(conn: &rusqlite::Connection, id_or_query: &str) -> Vec<String> {
+    if let Ok(id) = conn.query_row(
+        "SELECT id FROM memory WHERE id=?1",
+        params![id_or_query],
+        |r| r.get::<_, String>(0),
+    ) {
+        return vec![id];
+    }
+    let pat = format!("%{}%", like_escape(&id_or_query.to_lowercase()));
+    match conn.prepare(
+        "SELECT id FROM memory WHERE status='active' AND lower(content) LIKE ?1 ESCAPE '\\' LIMIT 100",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map(params![pat], |r| r.get::<_, String>(0))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default(),
+        Err(e) => {
+            log_err(
                 "MEMORY_FORGET_QUERY_FAILED",
                 "gagal mencari memori untuk dilupakan",
                 e.to_string(),
-            ),
+            );
+            vec![]
         }
     }
+}
+/// Seluruh rantai supersedes (dua arah) dari seed: inilah jumlah
+/// yang benar-benar akan dihapus, jadi konfirmasi massal dihitung
+/// dari sini, bukan hanya seed.
+fn forget_closure(conn: &rusqlite::Connection, seeds: Vec<String>) -> Vec<String> {
+    let mut all: Vec<String> = vec![];
+    let mut queue = seeds;
+    while let Some(id) = queue.pop() {
+        if all.contains(&id) {
+            continue;
+        }
+        all.push(id.clone());
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM memory WHERE supersedes=?1 UNION SELECT supersedes FROM memory WHERE id=?1 AND supersedes IS NOT NULL",
+        ) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0));
+        if let Ok(it) = rows {
+            for n in it.filter_map(|r| r.ok()) {
+                if !all.contains(&n) {
+                    queue.push(n);
+                }
+            }
+        }
+    }
+    all
+}
+fn forget_candidates(db: &Db, id_or_query: &str) -> usize {
+    let conn = db.lock().unwrap();
+    let seeds = forget_seeds(&conn, id_or_query);
+    // Hitung hanya yang aktif di rantai (yang akan tombstone).
+    forget_closure(&conn, seeds)
+        .into_iter()
+        .filter(|id| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory WHERE id=?1 AND status='active'",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                > 0
+        })
+        .count()
+}
+fn forget_inner(db: &Db, id_or_query: &str) -> usize {
+    let conn = db.lock().unwrap();
+    let seeds = forget_seeds(&conn, id_or_query);
     if seeds.is_empty() {
         log_warn(
             "MEMORY_FORGET_NOT_FOUND",
@@ -556,28 +634,7 @@ fn forget_inner(db: &Db, id_or_query: &str) -> usize {
         );
         return 0;
     }
-    // BFS over supersedes links (both directions).
-    let mut all: Vec<String> = vec![];
-    let mut queue = seeds;
-    while let Some(id) = queue.pop() {
-        if all.contains(&id) {
-            continue;
-        }
-        all.push(id.clone());
-        let mut stmt = match conn.prepare(
-            "SELECT id FROM memory WHERE supersedes=?1 UNION SELECT supersedes FROM memory WHERE id=?1 AND supersedes IS NOT NULL") {
-            Ok(s) => s, Err(_) => continue,
-        };
-        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0));
-        if let Ok(it) = rows {
-            let ns: Vec<String> = it.filter_map(|r| r.ok()).collect();
-            for n in ns {
-                if !all.contains(&n) {
-                    queue.push(n);
-                }
-            }
-        }
-    }
+    let all = forget_closure(&conn, seeds);
     let now = util::now_ms();
     let mut count = 0usize;
     for id in &all {

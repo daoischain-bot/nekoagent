@@ -173,6 +173,20 @@ struct Ctx {
     sessions: Sessions,
 }
 
+/// Keadaan bind nyata port dashboard: "bound" bila ada yang
+/// mendengarkan di 127.0.0.1:port, "free" bila bind percobaan
+/// berhasil (dashboard tidak jalan), selain itu pesan error.
+pub fn bind_state(port: u16) -> &'static str {
+    // Probe connect, bukan bind: probe tidak boleh merebut port
+    // sesaat dan menggagalkan bind dashboard yang sedang start.
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)) {
+        Ok(_) => "bound",
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => "free",
+        Err(_) => "error",
+    }
+}
+
 /// Blocking dashboard server; returns when `stop` is set or binding fails.
 /// Binds 127.0.0.1 only — never exposed to the LAN.
 pub fn run_dashboard(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop: &AtomicBool) {
@@ -638,12 +652,12 @@ pub fn tasks_value(db: &Db, limit: usize) -> Value {
          FROM tasks ORDER BY created_ms DESC LIMIT ?1") {
         if let Ok(rows) = stmt.query_map(rusqlite::params![limit as i64], |r| Ok(json!({
             "id": r.get::<_, String>(0)?, "session_id": r.get::<_, String>(1)?,
-            "goal": util::truncate(&crate::log::redact(&r.get::<_, String>(2)?), 300),
+            "goal": util::truncate(&crate::log::redact_goal(&r.get::<_, String>(2)?), 300),
             "status": r.get::<_, String>(3)?, "step": r.get::<_, i64>(4)?,
             "tokens_in": r.get::<_, i64>(5)?, "tokens_out": r.get::<_, i64>(6)?,
             "cost": r.get::<_, f64>(7)?, "created_ms": r.get::<_, i64>(8)?,
             "updated_ms": r.get::<_, i64>(9)?,
-            "error": r.get::<_, Option<String>>(10)?,
+            "error": r.get::<_, Option<String>>(10)?.map(|e| util::truncate(&crate::log::redact(&e), 500)),
         }))) {
             out = rows.flatten().collect();
         }
@@ -1022,9 +1036,14 @@ fn render_page(ctx: &Ctx, req: &Request, csrf: &str) -> String {
         html_escape(&cfg.setup.skipped.join(", ")))));
 
     // tasks
-    let task_rows = table_rows(&ctx.db,
+    let mut task_rows = table_rows(&ctx.db,
         "SELECT status, goal, step, tokens_in+tokens_out, cost, datetime(created_ms/1000,'unixepoch') \
          FROM tasks ORDER BY created_ms DESC LIMIT 20");
+    for row in task_rows.iter_mut() {
+        if let Some(goal) = row.get_mut(1) {
+            *goal = util::truncate(&crate::log::redact_goal(goal), 300);
+        }
+    }
     body.push_str(&section(
         "Tugas",
         "tasks",

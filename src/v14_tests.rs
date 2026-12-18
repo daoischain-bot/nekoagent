@@ -512,12 +512,12 @@ fn p35_mcp_unfreeze_revocation() {
     let dir = tmp("mcp");
     let db = crate::store::open(&dir.join("state.sqlite")).unwrap();
     // approved lama harus dicabut bila tidak lagi di allowed_tools
-    assert_eq!(crate::mcp::approved_after_discover(true, false), 0);
-    assert_eq!(crate::mcp::approved_after_discover(false, true), 1);
+    assert_eq!(crate::mcp::approved_after_discover(true, false, false), 0);
+    assert_eq!(crate::mcp::approved_after_discover(false, true, false), 1);
     // freeze tidak cair hanya karena discover; butuh unfreeze eksplisit
     crate::store::meta_set(&db, "mcp_frozen:srv", "hashbaru");
     assert!(!crate::mcp::discover_clears_freeze(&db, "srv", "hashbaru"));
-    crate::mcp::unfreeze(&db, "srv").unwrap();
+    crate::mcp::unfreeze_reviewed(&db, "srv", "hashbaru").unwrap();
     assert!(crate::store::meta_get(&db, "mcp_frozen:srv")
         .map(|v| v.is_empty())
         .unwrap_or(true));
