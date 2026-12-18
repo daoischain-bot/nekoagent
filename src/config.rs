@@ -343,7 +343,17 @@ impl Default for MemoryCfg {
 #[serde(default)]
 pub struct LearningCfg {
     pub auto_promote: bool,
+    /// Cap token satu run eval suite eksplisit (`neko eval`).
     pub eval_budget_tokens: u64,
+    /// Cap token nyata satu refleksi latar (proposal + eval proposal).
+    /// 0 = tidak ada panggilan provider learning yang diizinkan.
+    pub reflection_token_budget: u64,
+    /// Cap token nyata learning per hari (UTC). 0 = provider learning mati.
+    pub daily_token_budget: u64,
+    /// Tugas sukses baru dianggap kompleks (layak antre refleksi) bila
+    /// langkah tool-nya mencapai angka ini, atau memakai >=3 tool berbeda,
+    /// atau ada langkah gagal. Tugas gagal/dikoreksi selalu layak antre.
+    pub min_complex_steps: usize,
     pub min_eval_cases: usize,
     pub candidate_build: String, // auto|github-actions|local|queue
     pub repo_path: String,
@@ -352,7 +362,10 @@ impl Default for LearningCfg {
     fn default() -> Self {
         LearningCfg {
             auto_promote: true,
-            eval_budget_tokens: 200_000,
+            eval_budget_tokens: 20_000,
+            reflection_token_budget: 12_000,
+            daily_token_budget: 60_000,
+            min_complex_steps: 4,
             min_eval_cases: 6,
             candidate_build: "auto".into(),
             repo_path: "".into(),
@@ -672,7 +685,7 @@ pub fn save_config(paths: &Paths, cfg: &Config) -> Result<(), String> {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Secrets {
     map: BTreeMap<String, String>,
 }
@@ -934,6 +947,15 @@ mod tests {
         assert_eq!(timezone_offset_ms("Asia/Jayapura"), 9 * 3_600_000);
         assert_eq!(timezone_offset_ms("UTC+8"), 8 * 3_600_000);
         assert_eq!(timezone_offset_ms("+07:30"), 7 * 3_600_000 + 30 * 60_000);
+    }
+    #[test]
+    fn learning_cfg_lama_dapat_default_anggaran() {
+        // Config lama tanpa field anggaran baru tidak boleh gagal parse
+        // atau jadi tanpa batas.
+        let cfg: Config = toml::from_str("[learning]\nauto_promote = true\n").unwrap();
+        assert_eq!(cfg.learning.reflection_token_budget, 12_000);
+        assert_eq!(cfg.learning.daily_token_budget, 60_000);
+        assert_eq!(cfg.learning.min_complex_steps, 4);
     }
     #[test]
     fn dashboard_url_hanya_bila_aktif() {

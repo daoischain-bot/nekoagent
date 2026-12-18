@@ -43,6 +43,51 @@ fn persist(cfg: &Config, secrets: &Secrets, paths: &Paths) -> Result<(), String>
     Ok(())
 }
 
+/// Hasil satu langkah setup. Jujur: skip/fail tidak pernah dicatat done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StepOutcome {
+    Done,
+    Skipped,
+    Failed(String),
+}
+impl StepOutcome {
+    fn state(&self) -> &'static str {
+        match self {
+            StepOutcome::Done => "done",
+            StepOutcome::Skipped => "skipped",
+            StepOutcome::Failed(_) => "failed",
+        }
+    }
+}
+fn provider_complete(cfg: &Config, secrets: &Secrets) -> bool {
+    cfg.provider_for_role("brain")
+        .map(|p| secrets.get(&p.api_key_env).is_some())
+        .unwrap_or(false)
+}
+/// Deteksi protokol dari base URL. Dipakai ulang setiap URL berubah,
+/// supaya protokol lama tidak nyangkut ke provider baru.
+pub fn detect_protocol(base_url: &str) -> &'static str {
+    let u = base_url.to_lowercase();
+    if u.contains("anthropic.com") || u.contains("/anthropic") {
+        "anthropic-messages"
+    } else if u.contains("generativelanguage.googleapis.com")
+        || u.contains("gemini")
+        || u.contains(":generatecontent")
+    {
+        "gemini-generate-content"
+    } else if u.trim_end_matches('/').ends_with("/responses") {
+        "openai-responses"
+    } else {
+        "openai-chat-completions"
+    }
+}
+const KNOWN_PROTOCOLS: &[&str] = &[
+    "openai-chat-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "gemini-generate-content",
+];
+
 fn mark(cfg: &mut Config, step: &str, state: &str) {
     cfg.setup
         .progress
@@ -113,93 +158,134 @@ fn parse_i64_list(s: &str) -> Vec<i64> {
 }
 
 // ---------- langkah-langkah ----------
-fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths: &Paths) {
+fn step_provider(
+    inp: &mut Input,
+    cfg: &mut Config,
+    secrets: &mut Secrets,
+    paths: &Paths,
+) -> StepOutcome {
     if cfg.providers.is_empty() {
         cfg.providers.push(ProviderCfg::default());
     }
     let mut p = cfg.providers[0].clone();
-    p.base_url = inp.ask("Base URL", &p.base_url.clone());
-    if p.base_url.contains("anthropic.com") {
-        p.protocol = "anthropic-messages".into();
-    } else if p.base_url.contains("generativelanguage.googleapis.com") {
-        p.protocol = "gemini-generate-content".into();
-    } else if !p.base_url.is_empty() && p.protocol.is_empty() {
-        p.protocol = "openai-chat-completions".into();
+    let old_url = p.base_url.clone();
+    p.base_url = inp.ask("Base URL (Enter = skip)", &p.base_url.clone());
+    if p.base_url.trim().is_empty() {
+        cfg.providers[0] = p;
+        println!("{}", crate::ui::notify_skip("Provider dilewati.", None));
+        return StepOutcome::Skipped;
     }
-    let key = inp.line("API key: ");
+    if p.base_url != old_url {
+        // URL berubah: deteksi ulang, protokol provider lama dibuang.
+        p.protocol = detect_protocol(&p.base_url).into();
+    } else if p.protocol.is_empty() {
+        p.protocol = detect_protocol(&p.base_url).into();
+    }
+    let has_key = secrets.get(&p.api_key_env).is_some();
+    let key = inp.line(if has_key {
+        "API key (Enter = pakai yang tersimpan): "
+    } else {
+        "API key: "
+    });
     if !key.is_empty() {
         secrets.set(&p.api_key_env.clone(), &key);
     }
-    if p.base_url.is_empty() {
-        cfg.providers[0] = p;
-        return;
-    }
     let api_key = secrets.get(&p.api_key_env);
-    print!("Mengambil daftar model... ");
-    let _ = std::io::stdout().flush();
-    let fetched = {
-        let _quiet = crate::ui::NoEchoGuard::enter();
-        crate::provider::list_models(&p, api_key.as_deref(), &[])
-    };
-    crate::ui::clear_line();
-    match fetched {
+    // Fetch timeout pendek + spinner (ui::fetch_models); gagal/kosong/batal
+    // selalu jatuh ke ketik model manual, bukan menggantung/menyerah.
+    let mut fetch_ok = false;
+    match crate::ui::fetch_models(&p, api_key.as_deref()) {
         Ok(models) if !models.is_empty() => {
+            fetch_ok = true;
             println!("{} model", models.len());
-            if let Some(m) = crate::ui::pick_model(&models, &p.model, &p.name) {
-                p.model = m;
+            match crate::ui::pick_model(&models, &p.model, &p.name) {
+                Some(m) => p.model = m,
+                None => {
+                    println!("Pilihan dibatalkan; ketik model manual atau Enter untuk tetap.");
+                    p.model = inp.ask("Model", &p.model.clone());
+                }
             }
         }
         Ok(_) => {
-            println!("kosong.");
+            println!("Daftar model kosong dari provider.");
             p.model = inp.ask("Model", &p.model.clone());
         }
         Err(e) => {
             println!(
-                "\n{}",
+                "{}",
                 crate::ui::notify_err(
                     &format!("Gagal mengambil daftar model: {}", e.message),
-                    None
+                    Some("Ketik model manual di bawah.")
                 )
             );
             p.model = inp.ask("Model", &p.model.clone());
         }
     }
-    if !p.model.is_empty() {
-        if let Ok(db) = crate::store::open(&paths.db()) {
-            let report = {
-                let _quiet = crate::ui::NoEchoGuard::enter();
-                crate::provider::probe(&p, api_key.as_deref(), &[], &db, false)
-            };
-            crate::ui::clear_line();
-            let tc = report["capabilities"]["tool_calling"]["status"]
-                .as_str()
-                .unwrap_or("unknown");
-            if tc == "supported" {
-                println!(
-                    "{}",
-                    crate::ui::notify_ok("Tes model OK, tool-calling didukung.", None)
-                );
-            } else {
-                println!(
-                    "{}",
-                    crate::ui::notify_warn(&format!("Tes model: tool-calling {}.", tc), None)
-                );
-            }
+    if p.model.trim().is_empty() {
+        cfg.providers[0] = p;
+        println!(
+            "{}",
+            crate::ui::notify_err("Model kosong; provider belum selesai diatur.", None)
+        );
+        return StepOutcome::Failed("model kosong".into());
+    }
+    // Probe jujur: hanya "OK" bila tool-calling benar-benar didukung.
+    let mut probe_ok = false;
+    if let Ok(db) = crate::store::open_existing(&paths.db()) {
+        let report = {
+            let _quiet = crate::ui::NoEchoGuard::enter();
+            let spinner = crate::ui::Spinner::start("mengetes model");
+            let r = crate::provider::probe(&p, api_key.as_deref(), &[], &db, false);
+            drop(spinner);
+            r
+        };
+        crate::ui::clear_line();
+        let tc = report["capabilities"]["tool_calling"]["status"]
+            .as_str()
+            .unwrap_or("unknown");
+        if tc == "supported" {
+            probe_ok = true;
+            println!(
+                "{}",
+                crate::ui::notify_ok("Tes model OK, tool-calling didukung.", None)
+            );
+        } else {
+            println!(
+                "{}",
+                crate::ui::notify_warn(
+                    &format!("Tes model: tool-calling {} (model tetap tersimpan).", tc),
+                    None
+                )
+            );
         }
     }
     cfg.providers[0] = p;
+    // Provider lokal tanpa key yang fetch/probe-nya terbukti jalan = Done;
+    // tanpa key dan tanpa bukti jalan = Failed jujur.
+    if api_key.is_none() && !fetch_ok && !probe_ok {
+        println!(
+            "{}",
+            crate::ui::notify_warn(
+                "API key belum diisi dan provider belum terbukti jalan; model tersimpan sebagian.",
+                None
+            )
+        );
+        StepOutcome::Failed("api key belum diisi".into())
+    } else {
+        StepOutcome::Done
+    }
 }
 
-fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
+fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) -> StepOutcome {
     let token = inp.line("Token bot (Enter = skip): ");
     if token.is_empty() && secrets.get(&cfg.telegram.token_env).is_none() {
         cfg.telegram.enabled = false;
-        return;
+        println!("{}", crate::ui::notify_skip("Telegram dilewati.", None));
+        return StepOutcome::Skipped;
     }
     if !token.is_empty() {
         secrets.set(&cfg.telegram.token_env.clone(), &token);
     }
-    cfg.telegram.enabled = true;
     let allow = cfg
         .telegram
         .allowlist
@@ -208,16 +294,35 @@ fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
         .collect::<Vec<_>>()
         .join(",");
     cfg.telegram.allowlist = parse_i64_list(&inp.ask("User ID kamu", &allow));
+    if cfg.telegram.allowlist.is_empty() {
+        cfg.telegram.enabled = false;
+        println!(
+            "{}",
+            crate::ui::notify_err(
+                "Allowlist kosong; Telegram belum diaktifkan (bot akan menolak semua pesan).",
+                None
+            )
+        );
+        return StepOutcome::Failed("allowlist telegram kosong".into());
+    }
+    cfg.telegram.enabled = true;
     if cfg.telegram.group_policy.is_empty() {
         cfg.telegram.group_policy = "mention".into();
     }
+    StepOutcome::Done
 }
 
-fn run_step(step: &str, inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths: &Paths) {
+fn run_step(
+    step: &str,
+    inp: &mut Input,
+    cfg: &mut Config,
+    secrets: &mut Secrets,
+    paths: &Paths,
+) -> StepOutcome {
     match step {
         "provider" => step_provider(inp, cfg, secrets, paths),
         "telegram" => step_telegram(inp, cfg, secrets),
-        _ => {}
+        _ => StepOutcome::Skipped,
     }
 }
 
@@ -304,12 +409,23 @@ fn print_summary(cfg: &Config, secrets: &Secrets, _paths: &Paths) {
     let model_owned =
         crate::ui::display_model(profile, report["provider"]["model"].as_str().unwrap_or(""));
     let model = model_owned.as_str();
-    if !model.is_empty() {
+    if provider_complete(cfg, secrets) {
         println!(
             "{}",
             crate::ui::notify_ok(
                 &format!("Tersimpan. Model aktif {}", model),
                 Some("Jalankan: neko")
+            )
+        );
+    } else if !model.is_empty() {
+        println!(
+            "{}",
+            crate::ui::notify_warn(
+                &format!(
+                    "Tersimpan sebagian. Model {} belum bisa dipakai: API key/provider belum lengkap.",
+                    model
+                ),
+                Some("Jalankan `neko setup` untuk melengkapi provider.")
             )
         );
     } else {
@@ -321,8 +437,27 @@ fn print_summary(cfg: &Config, secrets: &Secrets, _paths: &Paths) {
             )
         );
     }
-    if !cfg.telegram.enabled {
+    let telegram_ok = cfg.telegram.enabled
+        && !cfg.telegram.allowlist.is_empty()
+        && secrets.get(&cfg.telegram.token_env).is_some();
+    if telegram_ok {
+        println!("{}", crate::ui::notify_ok("Telegram aktif.", None));
+    } else if secrets.get(&cfg.telegram.token_env).is_some() || !cfg.telegram.allowlist.is_empty() {
+        println!(
+            "{}",
+            crate::ui::notify_warn(
+                "Telegram belum lengkap (token/allowlist); belum diaktifkan.",
+                None
+            )
+        );
+    } else {
         println!("{}", crate::ui::notify_skip("Telegram dilewati.", None));
+    }
+    if !cfg.setup.completed {
+        println!(
+            "{}",
+            crate::ui::notify_warn("Setup belum selesai.", Some("Lanjutkan: `neko setup`."))
+        );
     }
 }
 
@@ -343,11 +478,27 @@ fn has_arg(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn apply_noninteractive(cfg: &mut Config, secrets: &mut Secrets, args: &[String]) -> bool {
-    let mut touched = false;
+struct Noninteractive {
+    touched: bool,
+    failed: Vec<String>,
+}
+
+fn apply_noninteractive(
+    cfg: &mut Config,
+    secrets: &mut Secrets,
+    args: &[String],
+) -> Noninteractive {
+    let mut out = Noninteractive {
+        touched: false,
+        failed: vec![],
+    };
     if let Some(name) = arg_value(args, "--name") {
-        cfg.agent.display_name = name;
-        touched = true;
+        if name.trim().is_empty() {
+            out.failed.push("nama kosong".into());
+        } else {
+            cfg.agent.display_name = name;
+        }
+        out.touched = true;
     }
     let url = arg_value(args, "--provider-url");
     let model = arg_value(args, "--provider-model");
@@ -357,26 +508,33 @@ fn apply_noninteractive(cfg: &mut Config, secrets: &mut Secrets, args: &[String]
         if cfg.providers.is_empty() {
             cfg.providers.push(ProviderCfg::default());
         }
-        let p = &mut cfg.providers[0];
-        if let Some(u) = url {
-            p.base_url = u;
-        }
-        if let Some(m) = model {
-            p.model = m;
-        }
-        if let Some(pr) = protocol {
-            p.protocol = pr;
+        let old_url = cfg.providers[0].base_url.clone();
+        {
+            let p = &mut cfg.providers[0];
+            if let Some(u) = &url {
+                p.base_url = u.clone();
+            }
+            if let Some(m) = model {
+                p.model = m;
+            }
+            match &protocol {
+                Some(pr) if KNOWN_PROTOCOLS.contains(&pr.as_str()) => p.protocol = pr.clone(),
+                Some(pr) => out.failed.push(format!("protokol tidak dikenal: {}", pr)),
+                None => {
+                    if url.is_some() && p.base_url != old_url {
+                        // URL berubah tanpa protokol eksplisit: deteksi ulang.
+                        p.protocol = detect_protocol(&p.base_url).into();
+                    }
+                }
+            }
+            if let Some(env_name) = &key_env {
+                p.api_key_env = env_name.clone();
+            }
         }
         if let Some(env_name) = key_env {
-            // Nilai diambil dari environment proses ini, disimpan ke secrets.toml
-            // di bawah nama env yang sama; tidak pernah dicetak/dilog.
             match std::env::var(&env_name) {
-                Ok(v) if !v.is_empty() => {
-                    p.api_key_env = env_name.clone();
-                    secrets.set(&env_name, &v);
-                }
+                Ok(v) if !v.is_empty() => secrets.set(&env_name, &v),
                 _ => {
-                    p.api_key_env = env_name.clone();
                     LogRecord::new(
                         "warn",
                         "setup",
@@ -385,24 +543,30 @@ fn apply_noninteractive(cfg: &mut Config, secrets: &mut Secrets, args: &[String]
                     )
                     .hint("export env tersebut lalu ulangi, atau isi secrets.toml manual")
                     .emit();
+                    out.failed
+                        .push(format!("env {} kosong; API key belum tersimpan", env_name));
                 }
             }
         }
-        mark(cfg, "provider", "done");
-        touched = true;
+        if provider_complete(cfg, secrets) && out.failed.is_empty() {
+            mark(cfg, "provider", "done");
+        } else {
+            if !provider_complete(cfg, secrets) {
+                out.failed
+                    .push("provider belum lengkap (base URL/model/API key)".into());
+            }
+            mark(cfg, "provider", "failed");
+        }
+        out.touched = true;
     }
     let tg_env = arg_value(args, "--telegram-token-env");
     let allow = arg_value(args, "--allowlist");
     if tg_env.is_some() || allow.is_some() {
-        cfg.telegram.enabled = true;
         if let Some(env_name) = tg_env {
+            cfg.telegram.token_env = env_name.clone();
             match std::env::var(&env_name) {
-                Ok(v) if !v.is_empty() => {
-                    cfg.telegram.token_env = env_name.clone();
-                    secrets.set(&env_name, &v);
-                }
+                Ok(v) if !v.is_empty() => secrets.set(&env_name, &v),
                 _ => {
-                    cfg.telegram.token_env = env_name.clone();
                     LogRecord::new(
                         "warn",
                         "setup",
@@ -414,45 +578,76 @@ fn apply_noninteractive(cfg: &mut Config, secrets: &mut Secrets, args: &[String]
                     )
                     .hint("export env tersebut lalu ulangi, atau isi secrets.toml manual")
                     .emit();
+                    out.failed.push(format!(
+                        "env {} kosong; token Telegram belum tersimpan",
+                        env_name
+                    ));
                 }
             }
         }
         if let Some(a) = allow {
             cfg.telegram.allowlist = parse_i64_list(&a);
         }
-        mark(cfg, "telegram", "done");
-        touched = true;
+        let telegram_ok =
+            secrets.get(&cfg.telegram.token_env).is_some() && !cfg.telegram.allowlist.is_empty();
+        cfg.telegram.enabled = telegram_ok;
+        if telegram_ok {
+            mark(cfg, "telegram", "done");
+        } else {
+            out.failed
+                .push("telegram belum lengkap (token/allowlist)".into());
+            mark(cfg, "telegram", "failed");
+        }
+        out.touched = true;
     }
     if let Some(mode) = arg_value(args, "--gateway-mode") {
-        cfg.power.gateway_mode = match mode.as_str() {
-            "andal" | "reliable" => "reliable".into(),
-            "hemat" | "battery_saver" => "battery_saver".into(),
-            _ => "mixed".into(),
-        };
-        mark(cfg, "gateway", "done");
-        touched = true;
+        match mode.as_str() {
+            "andal" | "reliable" => cfg.power.gateway_mode = "reliable".into(),
+            "hemat" | "battery_saver" => cfg.power.gateway_mode = "battery_saver".into(),
+            "campuran" | "mixed" => cfg.power.gateway_mode = "mixed".into(),
+            other => out
+                .failed
+                .push(format!("mode gateway tidak dikenal: {}", other)),
+        }
+        if out.failed.is_empty() {
+            mark(cfg, "gateway", "done");
+        }
+        out.touched = true;
     }
-    touched
+    out
 }
 
 pub fn run_setup(cfg: &mut Config, secrets: &mut Secrets, paths: &Paths, args: &[String]) -> i32 {
     paths.ensure_all(cfg);
+    // Permission TIDAK pernah ditimpa setup: pilihan user (read-only/full/
+    // workspace + daftar allow/ask/deny) dipertahankan apa adanya.
 
     if has_arg(args, "--skip-all") {
         for step in STEPS {
             mark(cfg, step, "skipped");
         }
-        cfg.setup.completed = false;
         // flag non-interaktif lain tetap boleh mengisi sebagian (mis. provider)
-        apply_noninteractive(cfg, secrets, args);
+        let applied = apply_noninteractive(cfg, secrets, args);
+        cfg.setup.completed = provider_complete(cfg, secrets) && applied.failed.is_empty();
         return match persist(cfg, secrets, paths) {
             Ok(()) => {
-                println!(
-                    "Setup dilewati semua. Default aman aktif; fitur yang belum diatur nonaktif."
-                );
+                if applied.touched {
+                    println!("Setup sebagian dari flag; langkah lain dilewati.");
+                } else {
+                    println!(
+                        "Setup dilewati semua. Default aman aktif; fitur yang belum diatur nonaktif."
+                    );
+                }
                 println!("Lanjutkan kapan saja: `neko setup`. Cek status: `neko doctor`.");
+                for f in &applied.failed {
+                    eprintln!("gagal: {}", f);
+                }
                 print_summary(cfg, secrets, paths);
-                0
+                if applied.failed.is_empty() {
+                    0
+                } else {
+                    2
+                }
             }
             Err(e) => {
                 eprintln!("setup gagal menyimpan: {}", e);
@@ -461,15 +656,20 @@ pub fn run_setup(cfg: &mut Config, secrets: &mut Secrets, paths: &Paths, args: &
         };
     }
 
-    let noninteractive = apply_noninteractive(cfg, secrets, args);
-    if noninteractive && !std::io::stdin().is_terminal() {
-        if cfg.provider_for_role("brain").is_some() {
-            cfg.setup.completed = true;
-        }
+    let applied = apply_noninteractive(cfg, secrets, args);
+    if applied.touched && !std::io::stdin().is_terminal() {
+        cfg.setup.completed = provider_complete(cfg, secrets) && applied.failed.is_empty();
         return match persist(cfg, secrets, paths) {
             Ok(()) => {
+                for f in &applied.failed {
+                    eprintln!("gagal: {}", f);
+                }
                 print_summary(cfg, secrets, paths);
-                0
+                if applied.failed.is_empty() {
+                    0
+                } else {
+                    2
+                }
             }
             Err(e) => {
                 eprintln!("setup gagal menyimpan: {}", e);
@@ -492,6 +692,8 @@ pub fn run_setup(cfg: &mut Config, secrets: &mut Secrets, paths: &Paths, args: &
                 mark(cfg, step, "skipped");
             }
         }
+        cfg.setup.completed = provider_complete(cfg, secrets)
+            && cfg.setup.progress.get("provider").map(|s| s.as_str()) == Some("done");
         return match persist(cfg, secrets, paths) {
             Ok(()) => {
                 print_summary(cfg, secrets, paths);
@@ -507,27 +709,39 @@ pub fn run_setup(cfg: &mut Config, secrets: &mut Secrets, paths: &Paths, args: &
     // ---------- interaktif: langsung satu-satu, Enter = skip/default ----------
     let mut inp = Input::new();
     println!("{}\nSetup", crate::ui::banner(env!("CARGO_PKG_VERSION")));
-    cfg.agent.permission_mode = "workspace".into();
     paths.ensure_all(cfg);
     let total = STEPS.len();
+    let mut outcomes: Vec<StepOutcome> = Vec::new();
     for (i, step) in STEPS.iter().enumerate() {
         println!("\n[{}/{}] {}", i + 1, total, step_title(step));
-        run_step(step, &mut inp, cfg, secrets, paths);
-        mark(cfg, step, "done");
+        let outcome = run_step(step, &mut inp, cfg, secrets, paths);
+        mark(cfg, step, outcome.state());
+        outcomes.push(outcome);
+        cfg.setup.completed = false;
         if let Err(e) = persist(cfg, secrets, paths) {
             eprintln!("gagal menyimpan progres setup: {}", e);
             return 1;
         }
-        if inp.eof {
+        if inp.eof && i + 1 < total {
+            println!(
+                "{}",
+                crate::ui::notify_warn("Input berakhir; setup belum selesai.", None)
+            );
             print_summary(cfg, secrets, paths);
-            return 0;
+            return 2;
         }
     }
-    cfg.setup.completed = true;
+    // Selesai = provider benar-benar bisa dipakai; Telegram boleh skip.
+    cfg.setup.completed =
+        outcomes.first() == Some(&StepOutcome::Done) && provider_complete(cfg, secrets);
     match persist(cfg, secrets, paths) {
         Ok(()) => {
             print_summary(cfg, secrets, paths);
-            0
+            if outcomes.iter().any(|o| matches!(o, StepOutcome::Failed(_))) {
+                2
+            } else {
+                0
+            }
         }
         Err(e) => {
             eprintln!("setup gagal menyimpan: {}", e);
@@ -595,12 +809,102 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         // apply langsung agar test tidak bergantung pada tty runner
-        assert!(apply_noninteractive(&mut cfg, &mut secrets, &args));
+        let applied = apply_noninteractive(&mut cfg, &mut secrets, &args);
+        assert!(
+            applied.touched && applied.failed.is_empty(),
+            "{:?}",
+            applied.failed
+        );
         assert_eq!(cfg.provider_for_role("brain").unwrap().model, "model-x");
         assert_eq!(cfg.telegram.allowlist, vec![111, 222]);
         assert!(secrets.get("NEKO_TEST_PROVIDER_KEY_X").is_some());
         let report = activation_report(&cfg, &secrets);
         assert_eq!(report["status"], "siap");
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+    #[test]
+    fn deteksi_ulang_protokol_saat_url_berubah() {
+        assert_eq!(
+            detect_protocol("https://api.anthropic.com/v1"),
+            "anthropic-messages"
+        );
+        assert_eq!(
+            detect_protocol("https://generativelanguage.googleapis.com/v1beta"),
+            "gemini-generate-content"
+        );
+        assert_eq!(
+            detect_protocol("https://api.example.com/v1"),
+            "openai-chat-completions"
+        );
+        // Provider lama anthropic, URL diganti tanpa flag protokol:
+        // protokol lama tidak boleh nyangkut.
+        let mut cfg = Config::default();
+        cfg.providers.push(ProviderCfg {
+            base_url: "https://api.anthropic.com/v1".into(),
+            protocol: "anthropic-messages".into(),
+            model: "m".into(),
+            ..Default::default()
+        });
+        let mut secrets = Secrets::default();
+        secrets.set("NEKO_PROVIDER_KEY", "sk-x");
+        let args = vec![
+            "--provider-url".to_string(),
+            "https://api.example.com/v1".to_string(),
+        ];
+        let applied = apply_noninteractive(&mut cfg, &mut secrets, &args);
+        assert!(applied.failed.is_empty(), "{:?}", applied.failed);
+        assert_eq!(cfg.providers[0].protocol, "openai-chat-completions");
+    }
+    #[test]
+    fn noninteraktif_tidak_lengkap_jujur_failed() {
+        let mut cfg = Config::default();
+        cfg.agent.permission_mode = "read-only".into();
+        cfg.permissions.deny = vec!["bash".into()];
+        let mut secrets = Secrets::default();
+        // Hanya URL: model + key belum ada -> failed, bukan done.
+        let args = vec![
+            "--provider-url".to_string(),
+            "https://api.example.com/v1".to_string(),
+        ];
+        let applied = apply_noninteractive(&mut cfg, &mut secrets, &args);
+        assert!(!applied.failed.is_empty());
+        assert_eq!(
+            cfg.setup.progress.get("provider").map(|s| s.as_str()),
+            Some("failed")
+        );
+        assert!(!cfg.setup.skipped.iter().any(|s| s == "provider"));
+        // Telegram token env kosong + tanpa allowlist -> failed, tidak enabled.
+        std::env::remove_var("NEKO_TEST_TG_KOSONG_X");
+        let args = vec![
+            "--telegram-token-env".to_string(),
+            "NEKO_TEST_TG_KOSONG_X".to_string(),
+        ];
+        let applied = apply_noninteractive(&mut cfg, &mut secrets, &args);
+        assert!(!applied.failed.is_empty());
+        assert!(!cfg.telegram.enabled);
+        assert_eq!(
+            cfg.setup.progress.get("telegram").map(|s| s.as_str()),
+            Some("failed")
+        );
+        // Permission tidak ditimpa setup.
+        assert_eq!(cfg.agent.permission_mode, "read-only");
+        assert_eq!(cfg.permissions.deny, vec!["bash".to_string()]);
+    }
+    #[test]
+    fn skip_all_tidak_menimpa_permission() {
+        let paths = temp_paths("perm");
+        let mut cfg = Config::default();
+        cfg.agent.permission_mode = "full".into();
+        cfg.permissions.allow = vec!["read".into()];
+        let mut secrets = Secrets::default();
+        let rc = run_setup(&mut cfg, &mut secrets, &paths, &["--skip-all".to_string()]);
+        assert_eq!(rc, 0);
+        assert_eq!(cfg.agent.permission_mode, "full");
+        assert_eq!(cfg.permissions.allow, vec!["read".to_string()]);
+        assert_eq!(
+            cfg.setup.progress.get("provider").map(|s| s.as_str()),
+            Some("skipped")
+        );
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 }

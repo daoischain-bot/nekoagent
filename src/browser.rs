@@ -32,7 +32,7 @@ fn install_hint(engine: &str) -> &'static str {
     match engine {
         "chromium" => "install di Termux: pkg install chromium (atau set browser.chromium_path)",
         "firefox" => "install di Termux: pkg install firefox (atau set browser.firefox_path)",
-        "obscura" => "pasang binary obscura di PATH atau set browser.obscura_path di config.toml",
+        "obscura" => "Obscura belum tersedia di perangkat ini (build Android belum terbukti); browsing jatuh ke Chromium/fetch sampai binary obscura terpasang di PATH atau browser.obscura_path diatur",
         _ => "periksa browser.*_path di config.toml",
     }
 }
@@ -60,6 +60,39 @@ fn find_binary(cfg: &Config, engine: &str) -> Option<PathBuf> {
         _ => &[],
     };
     candidates.iter().find_map(|c| crate::tools::which(c))
+}
+
+/// Jalankan engine di process group sendiri (setsid) agar seluruh pohon
+/// prosesnya bisa dibunuh, bukan hanya proses induknya.
+fn engine_command(bin: &Path) -> Command {
+    if crate::tools::which("setsid").is_some() {
+        let mut cmd = Command::new("setsid");
+        cmd.arg(bin);
+        cmd
+    } else {
+        Command::new(bin)
+    }
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        // pid negatif = process group
+        libc::kill(-(pid as i32), libc::SIGTERM);
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn kill_process_group_hard(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 fn free_port() -> Option<u16> {
@@ -408,7 +441,13 @@ impl BrowserSession {
                 // NUL-delimited. Wire them to our stdin/stdout pipes via sh
                 // redirections; browser stdout goes to stderr so it cannot
                 // corrupt the protocol stream.
-                let mut cmd = Command::new("sh");
+                let mut cmd = if crate::tools::which("setsid").is_some() {
+                    let mut c = Command::new("setsid");
+                    c.arg("sh");
+                    c
+                } else {
+                    Command::new("sh")
+                };
                 cmd.arg("-c")
                     .arg("exec \"$@\" 3<&0 4>&1 1>&2")
                     .arg("sh")
@@ -475,7 +514,7 @@ impl BrowserSession {
                 ))
             }
             "chromium" => {
-                let mut cmd = Command::new(bin);
+                let mut cmd = engine_command(bin);
                 if cfg.browser.headless {
                     cmd.arg("--headless=new");
                 }
@@ -516,7 +555,11 @@ impl BrowserSession {
                         }
                     }
                     if Instant::now() > deadline {
+                        kill_process_group(child.id());
+                        std::thread::sleep(Duration::from_millis(200));
+                        kill_process_group_hard(child.id());
                         let _ = child.kill();
+                        let _ = child.wait();
                         return Err(berr(
                             "BROWSER_CDP_START_TIMEOUT",
                             "chromium tidak menulis DevToolsActivePort dalam 20 dtk",
@@ -524,7 +567,17 @@ impl BrowserSession {
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 };
-                let ws = ws_connect(&ws_url)?;
+                let ws = match ws_connect(&ws_url) {
+                    Ok(ws) => ws,
+                    Err(e) => {
+                        kill_process_group(child.id());
+                        std::thread::sleep(Duration::from_millis(200));
+                        kill_process_group_hard(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                };
                 Ok((
                     child,
                     Cdp {
@@ -545,7 +598,7 @@ impl BrowserSession {
                     })?
                 };
                 let token = util::random_hex(16);
-                let mut cmd = Command::new(bin);
+                let mut cmd = engine_command(bin);
                 cmd.args(["serve", "--port", &port.to_string()]);
                 // Random token via env (honored if the build supports it);
                 // the socket itself is loopback-only.
@@ -564,7 +617,17 @@ impl BrowserSession {
                     })?;
                 Self::drain_stderr(&mut child, "obscura");
                 let ws_url = Self::poll_cdp_ws(&mut child, port, "obscura")?;
-                let ws = ws_connect(&ws_url)?;
+                let ws = match ws_connect(&ws_url) {
+                    Ok(ws) => ws,
+                    Err(e) => {
+                        kill_process_group(child.id());
+                        std::thread::sleep(Duration::from_millis(200));
+                        kill_process_group_hard(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                };
                 Ok((
                     child,
                     Cdp {
@@ -580,7 +643,7 @@ impl BrowserSession {
                         "tidak ada port loopback bebas untuk Firefox",
                     )
                 })?;
-                let mut cmd = Command::new(bin);
+                let mut cmd = engine_command(bin);
                 if cfg.browser.headless {
                     cmd.arg("--headless");
                 }
@@ -602,7 +665,17 @@ impl BrowserSession {
                     })?;
                 Self::drain_stderr(&mut child, "firefox");
                 let ws_url = Self::poll_cdp_ws(&mut child, port, "firefox")?;
-                let ws = ws_connect(&ws_url)?;
+                let ws = match ws_connect(&ws_url) {
+                    Ok(ws) => ws,
+                    Err(e) => {
+                        kill_process_group(child.id());
+                        std::thread::sleep(Duration::from_millis(200));
+                        kill_process_group_hard(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                };
                 Ok((
                     child,
                     Cdp {
@@ -675,7 +748,11 @@ impl BrowserSession {
                 }
             }
             if Instant::now() > deadline {
+                kill_process_group(child.id());
+                std::thread::sleep(Duration::from_millis(200));
+                kill_process_group_hard(child.id());
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(berr(
                     "BROWSER_CDP_START_TIMEOUT",
                     format!(
@@ -753,8 +830,24 @@ impl BrowserSession {
 
     fn kill_child(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Bunuh seluruh process group (renderer/zygote/dll), bukan
+            // hanya induk; SIGTERM dulu, SIGKILL bila masih hidup.
+            kill_process_group(child.id());
+            let deadline = Instant::now() + Duration::from_millis(800);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => {
+                        kill_process_group_hard(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1208,9 +1301,133 @@ impl Drop for BrowserSession {
 }
 
 // ---------------------------------------------------------------- tool + doctor
-fn static_session() -> &'static Mutex<Option<BrowserSession>> {
-    static SESSION: OnceLock<Mutex<Option<BrowserSession>>> = OnceLock::new();
+/// Sesi global tunggal + cap waktu pakai terakhir untuk idle-close.
+/// Tanpa ini browser (mungkin dalam keadaan login) hidup selamanya.
+struct SessionSlot {
+    session: BrowserSession,
+    last_used: Instant,
+    idle_timeout: Duration,
+}
+fn static_session() -> &'static Mutex<Option<SessionSlot>> {
+    static SESSION: OnceLock<Mutex<Option<SessionSlot>>> = OnceLock::new();
     SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn idle_expired(last_used: Instant, timeout: Duration, now: Instant) -> bool {
+    !timeout.is_zero() && now.duration_since(last_used) >= timeout
+}
+
+fn slot_idle_timeout(slot: &SessionSlot) -> Duration {
+    // Human handoff butuh waktu login manual; tetap dibatasi 15 menit.
+    if slot.session.handed_off {
+        slot.idle_timeout.max(Duration::from_secs(15 * 60))
+    } else {
+        slot.idle_timeout
+    }
+}
+
+/// Tutup sesi bila idle melewati batas. Mengembalikan true bila ditutup.
+fn expire_idle_session(guard: &mut Option<SessionSlot>) -> bool {
+    let expired = match guard.as_ref() {
+        Some(slot) => idle_expired(slot.last_used, slot_idle_timeout(slot), Instant::now()),
+        None => false,
+    };
+    if expired {
+        if let Some(mut slot) = guard.take() {
+            log_browser(
+                "warn",
+                "BROWSER_IDLE_CLOSED",
+                format!(
+                    "browser {} ditutup otomatis setelah idle {} dtk",
+                    slot.session.engine,
+                    slot_idle_timeout(&slot).as_secs()
+                ),
+            );
+            slot.session.close();
+        }
+    }
+    expired
+}
+
+/// Thread penjaga: idle-close tetap terjadi walau tidak ada aksi browser
+/// berikutnya (daemon yang diam tidak boleh memegang sesi login selamanya).
+fn ensure_idle_reaper() {
+    static REAPER: OnceLock<()> = OnceLock::new();
+    REAPER.get_or_init(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(10));
+            if let Ok(mut guard) = static_session().try_lock() {
+                expire_idle_session(&mut guard);
+            }
+        });
+    });
+}
+
+/// Path screenshot hanya boleh di artifacts/ atau workspace, ekstensi .png,
+/// tanpa symlink escape dan bukan path rahasia. Path arbitrer ditolak.
+fn resolve_screenshot_path(cfg: &Config, paths: &Paths, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Ok(paths
+            .artifacts()
+            .join(format!("browser-{}.png", util::new_id("shot"))));
+    }
+    let p = PathBuf::from(raw);
+    let joined = if p.is_absolute() {
+        p
+    } else {
+        paths.workspace(cfg).join(p)
+    };
+    // normalisasi leksikal .. dan .
+    let mut lexical = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let canon = crate::tools::canonical_partial(&lexical);
+    let ext_ok = canon
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err(berr(
+            "BROWSER_SCREENSHOT_PATH_DENIED",
+            format!("path screenshot harus berakhiran .png: {}", canon.display()),
+        ));
+    }
+    if crate::tools::is_secret_path(&canon) {
+        return Err(berr(
+            "BROWSER_SCREENSHOT_PATH_DENIED",
+            format!("path screenshot rahasia ditolak: {}", canon.display()),
+        ));
+    }
+    let artifacts = crate::tools::canonical_partial(&paths.artifacts());
+    let workspace = crate::tools::canonical_partial(&paths.workspace(cfg));
+    if !canon.starts_with(&artifacts) && !canon.starts_with(&workspace) {
+        return Err(berr(
+            "BROWSER_SCREENSHOT_PATH_DENIED",
+            format!(
+                "path screenshot di luar artifacts/workspace ditolak: {}",
+                canon.display()
+            ),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&canon) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(berr(
+                "BROWSER_SCREENSHOT_PATH_DENIED",
+                format!(
+                    "path screenshot symlink/folder ditolak: {}",
+                    canon.display()
+                ),
+            ));
+        }
+    }
+    Ok(canon)
 }
 
 fn tool_err_from(e: String) -> ToolResult {
@@ -1237,18 +1454,31 @@ pub fn browser_tool(
             ToolResult::ok(serde_json::to_string_pretty(&d).unwrap_or_else(|_| d.to_string()))
         }
         "status" => {
-            let guard = static_session().lock().unwrap();
+            let mut guard = static_session().lock().unwrap();
+            let idle_closed = expire_idle_session(&mut guard);
+            let obscura_available = find_binary(cfg, "obscura").is_some();
             match guard.as_ref() {
-                Some(s) => ToolResult::ok(
-                    json!({
-                        "open": true, "engine": s.engine, "url": s.current_url,
-                        "handed_off": s.handed_off,
-                        "profile": if s.ephemeral { "ephemeral" } else { "persistent" },
-                    })
-                    .to_string(),
-                ),
+                Some(slot) => {
+                    let s = &slot.session;
+                    let timeout = slot_idle_timeout(slot);
+                    let idle_for = slot.last_used.elapsed();
+                    ToolResult::ok(
+                        json!({
+                            "open": true, "engine": s.engine, "url": s.current_url,
+                            "handed_off": s.handed_off,
+                            "profile": if s.ephemeral { "ephemeral" } else { "persistent" },
+                            "idle_timeout_seconds": timeout.as_secs(),
+                            "idle_remaining_seconds": timeout.saturating_sub(idle_for).as_secs(),
+                            "obscura_available": obscura_available,
+                            "obscura_status": if obscura_available { "tersedia" } else { "belum tersedia di perangkat ini" },
+                        })
+                        .to_string(),
+                    )
+                }
                 None => ToolResult::ok(
-                    json!({"open": false,
+                    json!({"open": false, "idle_closed": idle_closed,
+                    "obscura_available": obscura_available,
+                    "obscura_status": if obscura_available { "tersedia" } else { "belum tersedia di perangkat ini" },
                     "hint": "browser belum terbuka; aksi navigate akan membukanya"})
                     .to_string(),
                 ),
@@ -1256,16 +1486,21 @@ pub fn browser_tool(
         }
         "close" => {
             let mut guard = static_session().lock().unwrap();
-            match guard.as_mut() {
-                Some(s) => {
-                    s.close();
-                    *guard = None;
+            match guard.take() {
+                Some(mut slot) => {
+                    slot.session.close();
                     ToolResult::ok("browser ditutup")
                 }
                 None => ToolResult::ok("browser memang belum terbuka"),
             }
         }
         "handoff" => {
+            if mode == "read-only" {
+                return ToolResult::err(
+                    "BROWSER_READ_ONLY",
+                    "mode read-only: aksi browser handoff ditolak",
+                );
+            }
             if !cfg.browser.human_handoff {
                 log_browser(
                     "error",
@@ -1278,8 +1513,11 @@ pub fn browser_tool(
                 );
             }
             let mut guard = static_session().lock().unwrap();
+            expire_idle_session(&mut guard);
             match guard.as_mut() {
-                Some(s) => {
+                Some(slot) => {
+                    slot.last_used = Instant::now();
+                    let s = &mut slot.session;
                     s.handed_off = true;
                     log_browser(
                         "warn",
@@ -1298,9 +1536,18 @@ pub fn browser_tool(
             }
         }
         "resume" => {
+            if mode == "read-only" {
+                return ToolResult::err(
+                    "BROWSER_READ_ONLY",
+                    "mode read-only: aksi browser resume ditolak",
+                );
+            }
             let mut guard = static_session().lock().unwrap();
+            expire_idle_session(&mut guard);
             match guard.as_mut() {
-                Some(s) => {
+                Some(slot) => {
+                    slot.last_used = Instant::now();
+                    let s = &mut slot.session;
                     s.handed_off = false;
                     ToolResult::ok(format!(
                         "handoff selesai, otomasi lanjut di {}",
@@ -1311,7 +1558,12 @@ pub fn browser_tool(
             }
         }
         "navigate" | "snapshot" | "click" | "type" | "screenshot" | "download" => {
-            if mode == "read-only" && matches!(action, "click" | "type" | "download") {
+            if mode == "read-only"
+                && matches!(
+                    action,
+                    "click" | "type" | "download" | "navigate" | "screenshot"
+                )
+            {
                 log_browser(
                     "error",
                     "BROWSER_READ_ONLY",
@@ -1322,6 +1574,18 @@ pub fn browser_tool(
                     format!("mode read-only: aksi browser {} ditolak", action),
                 );
             }
+            let screenshot_path = if action == "screenshot" {
+                match resolve_screenshot_path(
+                    cfg,
+                    paths,
+                    args.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => return tool_err_from(e),
+                }
+            } else {
+                None
+            };
             // approvals for risky actions (before touching the browser)
             let needs_approve = match action {
                 "download" => true,
@@ -1334,7 +1598,7 @@ pub fn browser_tool(
                 "click" => mode != "full",
                 _ => false,
             };
-            if needs_approve && !cfg.permissions.allow.iter().any(|a| a == "browser") {
+            if needs_approve {
                 let summary = format!(
                     "browser {}: {}",
                     action,
@@ -1362,13 +1626,23 @@ pub fn browser_tool(
                 }
             }
             let mut guard = static_session().lock().unwrap();
+            expire_idle_session(&mut guard);
             if guard.is_none() {
                 match BrowserSession::open(cfg, paths) {
-                    Ok(s) => *guard = Some(s),
+                    Ok(s) => {
+                        ensure_idle_reaper();
+                        *guard = Some(SessionSlot {
+                            session: s,
+                            last_used: Instant::now(),
+                            idle_timeout: Duration::from_secs(cfg.browser.idle_timeout_seconds),
+                        })
+                    }
                     Err(e) => return tool_err_from(e),
                 }
             }
-            let session = guard.as_mut().unwrap();
+            let slot = guard.as_mut().unwrap();
+            slot.last_used = Instant::now();
+            let session = &mut slot.session;
             let result: Result<Value, String> = match action {
                 "navigate" => {
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -1387,22 +1661,7 @@ pub fn browser_tool(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 ),
-                "screenshot" => {
-                    let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let path = if raw.is_empty() {
-                        paths
-                            .artifacts()
-                            .join(format!("browser-{}.png", util::new_id("shot")))
-                    } else {
-                        let p = PathBuf::from(raw);
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            paths.workspace(cfg).join(p)
-                        }
-                    };
-                    session.screenshot(&path)
-                }
+                "screenshot" => session.screenshot(screenshot_path.as_ref().unwrap()),
                 "download" => {
                     let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
                     if url.is_empty() {
@@ -1449,8 +1708,8 @@ pub fn browser_tool(
                     // Engine died mid-navigation: verified failure, reopening
                     // for a future navigate is safe. Click/type are NOT retried.
                     if e.contains("BROWSER_CDP_CLOSED") || e.contains("BROWSER_EXITED") {
-                        if let Some(mut s) = guard.take() {
-                            s.kill_child();
+                        if let Some(mut slot) = guard.take() {
+                            slot.session.kill_child();
                         }
                     }
                     tool_err_from(e)
@@ -1486,10 +1745,16 @@ pub fn doctor(cfg: &Config, paths: &Paths) -> Value {
                         v.lines().next().unwrap_or("").trim().to_string()
                     })
                     .unwrap_or_else(|e| format!("(gagal --version: {})", e));
-                engines.push(json!({"engine": engine, "found": true,
+                engines.push(json!({"engine": engine, "found": true, "available": true,
+                    "status": "tersedia",
                     "path": bin.display().to_string(), "version": version}));
             }
-            None => engines.push(json!({"engine": engine, "found": false,
+            None => engines.push(json!({"engine": engine, "found": false, "available": false,
+                "status": if engine == "obscura" {
+                    "belum tersedia di perangkat ini (build Android belum terbukti)"
+                } else {
+                    "tidak terpasang"
+                },
                 "hint": install_hint(engine)})),
         }
     }
@@ -1545,11 +1810,27 @@ pub fn doctor(cfg: &Config, paths: &Paths) -> Value {
             }
         }
     };
+    let obscura_available = engines
+        .iter()
+        .any(|e| e["engine"] == "obscura" && e["available"] == json!(true));
+    let active_engine = engines
+        .iter()
+        .find(|e| e["available"] == json!(true))
+        .map(|e| e["engine"].clone())
+        .unwrap_or(Value::Null);
     json!({
         "primary_engine": cfg.browser.primary_engine,
         "fallback_engine": cfg.browser.fallback_engine,
         "cdp_transport": cfg.browser.cdp_transport,
         "profile": cfg.browser.profile,
+        "idle_timeout_seconds": cfg.browser.idle_timeout_seconds,
+        "obscura_available": obscura_available,
+        "obscura_status": if obscura_available {
+            "tersedia"
+        } else {
+            "belum tersedia di perangkat ini (build Android belum terbukti); browsing jatuh ke Chromium/fetch"
+        },
+        "active_engine": active_engine,
         "engines": engines,
         "cdp_contract_fixture": fixture,
     })
@@ -1574,6 +1855,13 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| e["found"] == json!(false) && e.get("hint").is_some()));
+        // status Obscura harus jujur: belum tersedia, bukan seolah siap
+        assert_eq!(d["obscura_available"], json!(false));
+        assert!(d["obscura_status"]
+            .as_str()
+            .unwrap()
+            .contains("belum tersedia"));
+        assert_eq!(d["active_engine"], Value::Null);
     }
     #[test]
     fn open_missing_binary_errors_clearly() {
@@ -1586,5 +1874,136 @@ mod tests {
         };
         let err = BrowserSession::open(&cfg, &paths).err().unwrap();
         assert!(err.contains("BROWSER_BINARY_NOT_FOUND"), "{}", err);
+    }
+    #[test]
+    fn screenshot_path_confined() {
+        let base = std::env::temp_dir().join(format!("neko-shot-{}", util::random_hex(6)));
+        let home = base.join("home");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(home.join("artifacts")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut cfg = Config::default();
+        cfg.agent.workspace = ws.display().to_string();
+        let paths = Paths { home: home.clone() };
+        // default ke artifacts
+        let d = resolve_screenshot_path(&cfg, &paths, "").unwrap();
+        assert!(d.starts_with(home.join("artifacts")));
+        // relatif di workspace boleh
+        assert!(resolve_screenshot_path(&cfg, &paths, "shot.png").is_ok());
+        assert!(resolve_screenshot_path(&cfg, &paths, "sub/shot.png").is_ok());
+        // arbitrer / escape / bukan png ditolak
+        for raw in [
+            "/etc/cron.d/evil.png",
+            "../evil.png",
+            "../../etc/evil.png",
+            "shot.txt",
+            "config.toml",
+            "/tmp/evil.png",
+        ] {
+            assert!(
+                resolve_screenshot_path(&cfg, &paths, raw).is_err(),
+                "harus ditolak: {}",
+                raw
+            );
+        }
+        // symlink folder di workspace yang menunjuk keluar ditolak
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink("/etc", ws.join("escape"));
+            assert!(resolve_screenshot_path(&cfg, &paths, "escape/evil.png").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_expiry_logic() {
+        let t0 = Instant::now();
+        assert!(!idle_expired(t0, Duration::from_secs(120), t0));
+        assert!(!idle_expired(
+            t0,
+            Duration::from_secs(120),
+            t0 + Duration::from_secs(119)
+        ));
+        assert!(idle_expired(
+            t0,
+            Duration::from_secs(120),
+            t0 + Duration::from_secs(120)
+        ));
+        // timeout 0 = nonaktif (pilihan config eksplisit)
+        assert!(!idle_expired(
+            t0,
+            Duration::ZERO,
+            t0 + Duration::from_secs(99999)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_kills_children() {
+        // induk + anak tidur; bunuh grup harus mematikan keduanya
+        let mut cmd = if crate::tools::which("setsid").is_some() {
+            let mut c = Command::new("setsid");
+            c.arg("sh");
+            c
+        } else {
+            Command::new("sh")
+        };
+        let mut child = cmd
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut out = String::new();
+        if let Some(mut so) = child.stdout.take() {
+            let mut buf = [0u8; 64];
+            let n = so.read(&mut buf).unwrap_or(0);
+            out = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        }
+        let grandchild: i32 = out
+            .lines()
+            .next()
+            .unwrap_or("0")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        kill_process_group(pid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !exited {
+            kill_process_group_hard(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = child.wait();
+        assert!(exited, "induk harus mati oleh SIGTERM grup");
+        if grandchild > 0 {
+            // anak harus ikut mati (ESRCH) atau jadi zombie yang direap init;
+            // beri waktu singkat lalu periksa sinyal 0
+            let mut gone = false;
+            for _ in 0..40 {
+                let rc = unsafe { libc::kill(grandchild, 0) };
+                if rc != 0 {
+                    gone = true;
+                    break;
+                }
+                // zombie di /proc juga berarti sudah mati
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", grandchild)) {
+                    if stat.contains(") Z ") {
+                        gone = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(gone, "anak {} harus ikut mati bersama grup", grandchild);
+        }
     }
 }

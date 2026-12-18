@@ -9,6 +9,14 @@ use crate::util;
 pub type Db = Arc<Mutex<Connection>>;
 
 pub fn open(path: &Path) -> Result<Db, String> {
+    open_inner(path, true)
+}
+/// Buka DB tanpa pemulihan startup (tidak me-reset tugas/intent running):
+/// untuk proses kedua (mis. setup) saat gateway sedang jalan.
+pub fn open_existing(path: &Path) -> Result<Db, String> {
+    open_inner(path, false)
+}
+fn open_inner(path: &Path, recover: bool) -> Result<Db, String> {
     if let Some(p) = path.parent() {
         let _ = util::ensure_dir(p);
     }
@@ -27,7 +35,7 @@ pub fn open(path: &Path) -> Result<Db, String> {
         e.to_string()
     })?;
     let db = Arc::new(Mutex::new(conn));
-    init(&db)?;
+    init_inner(&db, recover)?;
     Ok(db)
 }
 
@@ -46,7 +54,11 @@ fn exec(db: &Db, sql: &str) -> Result<(), String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn init(db: &Db) -> Result<(), String> {
+    init_inner(db, true)
+}
+fn init_inner(db: &Db, recover: bool) -> Result<(), String> {
     exec(db, "
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
@@ -106,8 +118,12 @@ pub fn init(db: &Db) -> Result<(), String> {
             INSERT INTO memory_fts(memory_fts, rowid, content) VALUES('delete', old.rowid, old.content);
             INSERT INTO memory_fts(rowid, content) VALUES (new.rowid, new.content); END;
     ");
+    // Migrasi kolom claim scheduler (DB lama): lease agar claim
+    // transaksional bisa dipulihkan bila pekerja mati di tengah jalan.
+    ensure_column(db, "cron_jobs", "claimed_ms", "INTEGER");
+    ensure_column(db, "queue", "claimed_ms", "INTEGER");
     // recover unknown intents: running at startup = outcome unknown
-    {
+    if recover {
         let conn = db.lock().unwrap();
         match conn.execute("UPDATE intents SET status='needs_reconciliation', updated_ms=?1 WHERE status='running'", params![util::now_ms()]) {
             Ok(n) if n > 0 => LogRecord::new("warn", "system", "RESUME_UNKNOWN_ACTIONS",
@@ -119,6 +135,39 @@ pub fn init(db: &Db) -> Result<(), String> {
         let _ = conn.execute("UPDATE tasks SET status='paused' WHERE status IN ('running','executing_tools','calling_model')", []);
     }
     Ok(())
+}
+
+fn ensure_column(db: &Db, table: &str, column: &str, decl: &str) {
+    let conn = db.lock().unwrap();
+    let exists = conn
+        .prepare(&format!("PRAGMA table_info({})", table))
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .map(|it| it.filter_map(|r| r.ok()).any(|n| n == column))
+        })
+        .unwrap_or(false);
+    if !exists {
+        if let Err(e) = conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, decl),
+            [],
+        ) {
+            LogRecord::new(
+                "error",
+                "sqlite",
+                "SQLITE_MIGRATION_FAILED",
+                format!("gagal menambah kolom {}.{}", table, column),
+            )
+            .cause(e.to_string())
+            .emit();
+        }
+    }
+}
+
+pub fn meta_delete(db: &Db, k: &str) -> bool {
+    let conn = db.lock().unwrap();
+    conn.execute("DELETE FROM meta WHERE k=?1", params![k])
+        .map(|n| n > 0)
+        .unwrap_or(false)
 }
 
 pub fn event(
@@ -306,6 +355,141 @@ pub fn unknown_intents(db: &Db) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+pub fn session_exists(db: &Db, id: &str) -> bool {
+    let conn = db.lock().unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id=?1",
+        params![id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+/// Sesi CLI terakhir untuk di-resume: penanda eksplisit `cli_last_session`
+/// bila sesinya masih ada, selain itu sesi "utama" terbaru (DB lama
+/// sebelum penanda ada). Sesi Telegram/cron tidak ikut ter-resume.
+pub fn cli_session_resume(db: &Db) -> Option<String> {
+    if let Some(id) = meta_get(db, "cli_last_session") {
+        if session_exists(db, &id) {
+            return Some(id);
+        }
+    }
+    let conn = db.lock().unwrap();
+    conn.query_row(
+        "SELECT id FROM sessions WHERE title='utama' ORDER BY updated_ms DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+pub fn cli_session_remember(db: &Db, id: &str) {
+    meta_set(db, "cli_last_session", id);
+}
+pub fn session_node_count(db: &Db, session: &str) -> i64 {
+    let conn = db.lock().unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM nodes WHERE session_id=?1",
+        params![session],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+// ---------- izin selamanya (approval_always:<hash>) ----------
+// agent::record_always_approval hanya menyimpan hash+timestamp; label
+// manusiawi disimpan terpisah oleh UI saat izin diberikan, supaya
+// /permissions bisa menampilkan dan mencabutnya dengan masuk akal.
+pub fn record_always_label(db: &Db, action_hash: &str, label: &str) {
+    if action_hash.len() >= 16 && action_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        let clean = crate::log::redact(label);
+        let mut lines = clean.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+        let first = lines.next().unwrap_or("");
+        // Sertakan perintah persisnya bila ada, agar daftar terbaca.
+        let command = clean
+            .lines()
+            .skip_while(|l| l.trim() != "perintah persis:")
+            .nth(1)
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty());
+        let text = match command {
+            Some(cmd) => format!("{}: {}", first, cmd),
+            None => first.to_string(),
+        };
+        meta_set(
+            db,
+            &format!("approval_always_label:{}", action_hash),
+            &util::truncate(&text, 160),
+        );
+    }
+}
+pub fn list_always_approvals(db: &Db) -> Vec<Value> {
+    let rows: Vec<(String, String)> = {
+        let conn = db.lock().unwrap();
+        let mut stmt = match conn
+            .prepare("SELECT k,v FROM meta WHERE k LIKE 'approval_always:%' ORDER BY v DESC")
+        {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        mapped
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    rows.into_iter()
+        .filter_map(|(k, v)| {
+            let hash = k.strip_prefix("approval_always:")?.to_string();
+            if hash.starts_with("label:") {
+                return None;
+            }
+            let label =
+                meta_get(db, &format!("approval_always_label:{}", hash)).unwrap_or_default();
+            Some(json!({
+                "hash": hash,
+                "granted_ms": v.parse::<i64>().unwrap_or(0),
+                "label": label,
+            }))
+        })
+        .collect()
+}
+pub fn revoke_always_approval(db: &Db, action_hash: &str) -> bool {
+    let removed = meta_delete(db, &format!("approval_always:{}", action_hash));
+    meta_delete(db, &format!("approval_always_label:{}", action_hash));
+    removed
+}
+/// Pilih hash dari selector /permissions: nomor urut daftar, prefix hash
+/// unik (>=4), atau "all"/"semua". Ambigu/tidak ketemu = Err jujur.
+pub fn resolve_always_selector(list: &[Value], selector: &str) -> Result<Vec<String>, String> {
+    let sel = selector.trim().to_lowercase();
+    if sel == "all" || sel == "semua" {
+        return Ok(list
+            .iter()
+            .filter_map(|v| v["hash"].as_str().map(|h| h.to_string()))
+            .collect());
+    }
+    if let Ok(n) = sel.parse::<usize>() {
+        if n >= 1 && n <= list.len() {
+            return Ok(vec![list[n - 1]["hash"].as_str().unwrap_or("").to_string()]);
+        }
+        return Err(format!("nomor {} di luar daftar (1-{})", n, list.len()));
+    }
+    if sel.len() < 4 || !sel.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("pakai nomor daftar, prefix hash, atau all".into());
+    }
+    let hits: Vec<String> = list
+        .iter()
+        .filter_map(|v| v["hash"].as_str())
+        .filter(|h| h.starts_with(&sel))
+        .map(|h| h.to_string())
+        .collect();
+    match hits.len() {
+        1 => Ok(hits),
+        0 => Err(format!("tidak ada izin dengan hash {}", sel)),
+        _ => Err(format!("prefix {} ambigu ({} izin cocok)", sel, hits.len())),
+    }
+}
+
 pub fn metric(db: &Db, name: &str, value: f64, labels: &Value) {
     let conn = db.lock().unwrap();
     let _ = conn.execute(
@@ -349,5 +533,112 @@ pub fn checkpoint(db: &Db) {
         )
         .cause(e.to_string())
         .emit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp_db(tag: &str) -> (Db, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("neko-store-test-{}-{}", tag, util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        (open(&dir.join("state.sqlite")).unwrap(), dir)
+    }
+    #[test]
+    fn resume_sesi_cli_terakhir() {
+        let (db, dir) = temp_db("resume");
+        assert_eq!(cli_session_resume(&db), None);
+        let tg = create_session(&db, None, "telegram 123", "main");
+        add_node(&db, &tg, None, "user", "halo", "user_instruction", None);
+        assert_eq!(
+            cli_session_resume(&db),
+            None,
+            "sesi telegram ikut ter-resume"
+        );
+        let utama = create_session(&db, None, "utama", "main");
+        add_node(
+            &db,
+            &utama,
+            None,
+            "user",
+            "ingat ini",
+            "user_instruction",
+            None,
+        );
+        assert_eq!(cli_session_resume(&db).as_deref(), Some(utama.as_str()));
+        let baru = create_session(&db, None, "utama", "main");
+        cli_session_remember(&db, &baru);
+        assert_eq!(cli_session_resume(&db).as_deref(), Some(baru.as_str()));
+        cli_session_remember(&db, "ses-sudah-dihapus");
+        assert!(
+            cli_session_resume(&db).is_some(),
+            "penanda basi harus jatuh ke sesi utama terbaru"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn izin_selamanya_daftar_dan_cabut() {
+        let (db, dir) = temp_db("always");
+        let h1 = "a".repeat(64);
+        let h2 = format!("aaaa{}", "b".repeat(60));
+        meta_set(&db, &format!("approval_always:{}", h1), "1000");
+        meta_set(&db, &format!("approval_always:{}", h2), "2000");
+        record_always_label(&db, &h1, "Jalankan perintah\nperintah persis:\nrm x");
+        let list = list_always_approvals(&db);
+        assert_eq!(
+            list.len(),
+            2,
+            "label ikut terdaftar sebagai izin: {:?}",
+            list
+        );
+        assert!(
+            list.iter()
+                .any(|v| v["label"].as_str().unwrap_or("").contains("rm x")),
+            "{:?}",
+            list
+        );
+        // selector: nomor, prefix unik, ambigu, all
+        assert_eq!(resolve_always_selector(&list, "1").unwrap().len(), 1);
+        assert!(resolve_always_selector(&list, "9").is_err());
+        assert!(
+            resolve_always_selector(&list, "aa").is_err(),
+            "prefix pendek diterima"
+        );
+        assert!(
+            resolve_always_selector(&list, "aaaa").is_err(),
+            "prefix ambigu diterima"
+        );
+        assert_eq!(
+            resolve_always_selector(&list, "aaaab").unwrap(),
+            vec![h2.clone()]
+        );
+        assert_eq!(resolve_always_selector(&list, "all").unwrap().len(), 2);
+        assert!(revoke_always_approval(&db, &h1));
+        assert!(!revoke_always_approval(&db, &h1));
+        assert_eq!(list_always_approvals(&db).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn kolom_claimed_ms_ada() {
+        let (db, dir) = temp_db("claimcol");
+        let conn = db.lock().unwrap();
+        for table in ["cron_jobs", "queue"] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({})", table))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            assert!(
+                cols.iter().any(|c| c == "claimed_ms"),
+                "{}: {:?}",
+                table,
+                cols
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

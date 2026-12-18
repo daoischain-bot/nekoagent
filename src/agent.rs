@@ -342,8 +342,34 @@ pub fn run_task(req: RunTask<'_>) -> TaskOutcome {
     let task_id = store::create_task(req.db, req.session_id, req.goal);
     crate::log::set_context(Some(&task_id), Some(req.session_id));
     TASK_RUNNING.store(true, Ordering::SeqCst);
+    // Klon untuk prosesor learning latar; refleksi tidak pernah berjalan
+    // sinkron di jalur jawaban.
+    let learning_ctx = if req.cfg.features.learning {
+        Some((
+            req.cfg.clone(),
+            req.secrets.clone(),
+            req.db.clone(),
+            Paths {
+                home: req.paths.home.clone(),
+            },
+        ))
+    } else {
+        None
+    };
     let outcome = run_task_inner(req, &task_id, &trace);
-    TASK_RUNNING.store(false, Ordering::SeqCst);
+    let depth = SCOPED_DEPTH.with(|d| d.get());
+    if depth == 0 {
+        TASK_RUNNING.store(false, Ordering::SeqCst);
+        if let Some((cfg, secrets, db, paths)) = learning_ctx {
+            // Latar: jawaban sudah selesai; gerbang idle/charging/baterai
+            // dan anggaran token ditegakkan di dalam prosesor. Antrean
+            // durable, jadi proses yang keburu keluar tidak menghilangkan
+            // refleksi (diproses kesempatan idle berikutnya).
+            std::thread::spawn(move || {
+                let _ = crate::learning::process_queued_reflections(&cfg, &secrets, &db, &paths, 3);
+            });
+        }
+    }
     crate::log::set_context(None, None);
     outcome
 }
@@ -391,6 +417,9 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
             &json!([]),
             &msg,
         );
+        // Antre refleksi latar saja; tanpa panggilan provider di sini.
+        let _ =
+            crate::learning::queue_reflection(cfg, db, task_id, "failed", &json!([]), goal, &msg);
         TaskOutcome {
             task_id: task_id.into(),
             status: "failed".into(),
@@ -618,37 +647,19 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
                 &Value::Array(steps_log.clone()),
                 "",
             );
-            let mut text = text;
-            if cfg.features.learning {
-                let learned = crate::learning::reflect_and_learn(cfg, secrets, db, paths, task_id);
-                // Promosi learning wajib memberi tahu user lewat jalur
-                // jawaban yang sama (CLI/Telegram), bukan diam-diam.
-                if learned.get("decision").and_then(|d| d.as_str()) == Some("promoted") {
-                    let kind = learned
-                        .get("kind")
-                        .and_then(|k| k.as_str())
-                        .unwrap_or("learning");
-                    let name = learned.get("name").and_then(|n| n.as_str()).unwrap_or("-");
-                    let note = format!(
-                        "🧠 Learning dipromosikan otomatis setelah lulus verifikasi/eval: {} \"{}\".",
-                        crate::log::redact(kind),
-                        crate::log::redact(name)
-                    );
-                    store::event(
-                        db,
-                        Some(session_id),
-                        Some(task_id),
-                        "learning_promoted_notified",
-                        "runtime",
-                        &note,
-                        &json!({"kind": kind, "name": name}),
-                    );
-                    if !text.trim().is_empty() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(&note);
-                }
-            }
+            // Learning keluar jalur jawaban: hanya antre durable bila
+            // kompleks/gagal/dikoreksi. Tanpa panggilan provider, tanpa
+            // menunggu promosi; pemberitahuan promosi lewat notifikasi
+            // daemon saat refleksi latar selesai.
+            let _ = crate::learning::queue_reflection(
+                cfg,
+                db,
+                task_id,
+                "completed",
+                &Value::Array(steps_log.clone()),
+                goal,
+                "",
+            );
             return TaskOutcome {
                 task_id: task_id.into(),
                 status: "completed".into(),
@@ -879,11 +890,19 @@ pub fn delegate(req: Delegate<'_>) -> ToolResult {
     if parent.permission_mode == "read-only" {
         sub_cfg.agent.permission_mode = "read-only".into();
     }
-    // Permission subset: explicit list wins; otherwise inherit parent's.
-    let scoped: Vec<String> = if !allowed_tools.is_empty() {
-        allowed_tools.to_vec()
+    // Permission subset: irisan dengan parent, tidak pernah memperluas.
+    let scoped: Vec<String> = if allowed_tools.is_empty() || parent.allowed_tools.is_empty() {
+        if parent.allowed_tools.is_empty() {
+            allowed_tools.to_vec()
+        } else {
+            parent.allowed_tools.clone()
+        }
     } else {
-        parent.allowed_tools.clone()
+        allowed_tools
+            .iter()
+            .filter(|t| parent.allowed_tools.contains(t))
+            .cloned()
+            .collect()
     };
     let prev_tools = SCOPED_TOOLS.with(|t| t.replace(scoped));
     let prev_depth = SCOPED_DEPTH.with(|d| d.replace(parent.depth + 1));

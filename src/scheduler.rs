@@ -580,7 +580,7 @@ fn execute_job(
         }
     }
     match kind {
-        "agent_task" | "task" | "prompt" => {
+        "agent_task" | "task" | "prompt" | "task_retry" => {
             let goal = payload
                 .get("goal")
                 .and_then(|g| g.as_str())
@@ -625,7 +625,7 @@ fn execute_job(
                 return (false, "name/script kosong".into());
             }
             let r = crate::learning::create_tool(cfg, secrets, db, paths, name, script);
-            (r["decision"] == "promoted", r.to_string())
+            (r["decision"] == "pending_approval", r.to_string())
         }
         "candidate_code" => {
             let description = payload
@@ -789,7 +789,6 @@ fn heartbeat(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, now: i64) 
 }
 
 fn retention_cleanup(cfg: &Config, db: &Db, now: i64) -> Value {
-    let conn = db.lock().unwrap();
     let mut counts = json!({});
     let jobs = [
         (
@@ -815,7 +814,7 @@ fn retention_cleanup(cfg: &Config, db: &Db, now: i64) -> Value {
         ),
         (
             "queue_done",
-            "DELETE FROM queue WHERE status IN ('done','expired')".to_string(),
+            "DELETE FROM queue WHERE status IN ('done','expired','failed')".to_string(),
         ),
         (
             "capability_cache",
@@ -825,30 +824,37 @@ fn retention_cleanup(cfg: &Config, db: &Db, now: i64) -> Value {
             ),
         ),
     ];
-    for (name, sql) in jobs {
-        match conn.execute(&sql, []) {
-            Ok(n) => counts[name] = json!(n),
-            Err(e) => log_err(
-                "SCHEDULER_RETENTION_FAILED",
-                format!("retention {} gagal", name),
-                e.to_string(),
-            ),
+    let expired: Vec<(String, String)> = {
+        let conn = db.lock().unwrap();
+        for (name, sql) in jobs {
+            match conn.execute(&sql, []) {
+                Ok(n) => counts[name] = json!(n),
+                Err(e) => log_err(
+                    "SCHEDULER_RETENTION_FAILED",
+                    format!("retention {} gagal", name),
+                    e.to_string(),
+                ),
+            }
         }
-    }
-    // Expired artifacts: delete files + rows.
-    let expired: Vec<(String, String)> = conn
-        .prepare("SELECT id,path FROM artifacts WHERE expires_ms IS NOT NULL AND expires_ms<?1")
-        .and_then(|mut s| {
-            s.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map(|it| it.filter_map(|r| r.ok()).collect())
-        })
-        .unwrap_or_default();
+        conn.prepare("SELECT id,path FROM artifacts WHERE expires_ms IS NOT NULL AND expires_ms<?1")
+            .and_then(|mut s| {
+                s.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map(|it| it.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
+    };
+    // Hapus file TANPA memegang lock DB (I/O lambat tidak memblokir claim/chat).
     let mut artifact_files = 0usize;
-    for (id, path) in &expired {
+    for (_, path) in &expired {
         if std::fs::remove_file(path).is_ok() {
             artifact_files += 1;
         }
-        let _ = conn.execute("DELETE FROM artifacts WHERE id=?1", params![id]);
+    }
+    if !expired.is_empty() {
+        let conn = db.lock().unwrap();
+        for (id, _) in &expired {
+            let _ = conn.execute("DELETE FROM artifacts WHERE id=?1", params![id]);
+        }
     }
     counts["artifact_files"] = json!(artifact_files);
     counts
@@ -916,13 +922,128 @@ fn periodic_update_check(
     }
 }
 
+// ---------- claim transaksional non-blocking ----------
+// Dua tick/proses yang bersamaan tidak boleh menjalankan job yang sama:
+// pemenang ditentukan satu UPDATE bersyarat (status/next_run/attempts
+// persis seperti yang dibaca). Claim tidak memblokir: mutex DB di-try_lock
+// dan busy_timeout SQLite dimatikan sesaat, jadi DB yang sedang dipegang
+// thread/proses lain menghasilkan Busy (job dilewati tick ini), bukan
+// antre menunggu. Lock tidak pernah dipegang selama job berjalan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Claim {
+    Won,
+    Lost,
+    Busy,
+}
+fn claim_update(db: &Db, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Claim {
+    let conn = match db.try_lock() {
+        Ok(c) => c,
+        Err(_) => return Claim::Busy,
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout=0;");
+    let result = conn.execute(sql, params);
+    let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+    match result {
+        Ok(1) => Claim::Won,
+        Ok(_) => Claim::Lost,
+        Err(e) => {
+            let busy = e.to_string().to_lowercase().contains("busy")
+                || e.to_string().to_lowercase().contains("locked");
+            if busy {
+                Claim::Busy
+            } else {
+                log_err("SCHEDULER_CLAIM_FAILED", "claim job gagal", e.to_string());
+                Claim::Lost
+            }
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn claim_cron(
+    db: &Db,
+    id: &str,
+    scheduled_for: i64,
+    next: Option<i64>,
+    is_once: bool,
+    now: i64,
+    run: bool,
+) -> Claim {
+    claim_update(
+        db,
+        "UPDATE cron_jobs SET status=?1, claimed_ms=?2, last_run_ms=?3, next_run_ms=?4, enabled=?5 \
+         WHERE id=?6 AND enabled=1 AND next_run_ms=?7 AND COALESCE(status,'')!='running'",
+        &[
+            &if run { "running" } else if is_once { "done" } else { "scheduled" },
+            &if run { Some(now) } else { None },
+            &now,
+            &next,
+            &if is_once { 0i64 } else { 1i64 },
+            &id,
+            &scheduled_for,
+        ],
+    )
+}
+fn finish_cron(db: &Db, id: &str, status: &str) {
+    let conn = db.lock().unwrap();
+    if let Err(e) = conn.execute(
+        "UPDATE cron_jobs SET status=?1, claimed_ms=NULL WHERE id=?2 AND status='running'",
+        params![status, id],
+    ) {
+        log_err(
+            "SCHEDULER_CRON_UPDATE_FAILED",
+            "gagal memperbarui status cron",
+            e.to_string(),
+        );
+    }
+}
+fn claim_queue(db: &Db, id: &str, attempts: i64, now: i64) -> Claim {
+    claim_update(
+        db,
+        "UPDATE queue SET status='running', claimed_ms=?1, attempts=attempts+1 \
+         WHERE id=?2 AND status='pending' AND attempts=?3",
+        &[&now, &id, &attempts],
+    )
+}
+/// Pulihkan claim basi (pekerja/proses mati di tengah job): queue kembali
+/// pending, cron kembali terjadwal due sekarang. Lease jauh di atas durasi
+/// job wajar agar job yang masih jalan tidak diduplikasi.
+fn recover_stale_claims(db: &Db, now: i64) {
+    let conn = db.lock().unwrap();
+    match conn.execute(
+        "UPDATE queue SET status='pending', claimed_ms=NULL \
+         WHERE status='running' AND (claimed_ms IS NULL OR claimed_ms<?1)",
+        params![now - 30 * 60_000],
+    ) {
+        Ok(n) if n > 0 => log_warn(
+            "SCHEDULER_CLAIM_RECOVERED",
+            format!("{} antrean claim basi dikembalikan pending", n),
+        ),
+        _ => {}
+    }
+    match conn.execute(
+        "UPDATE cron_jobs SET status='scheduled', claimed_ms=NULL, next_run_ms=?1, enabled=1 \
+         WHERE status='running' AND claimed_ms IS NOT NULL AND claimed_ms<?2",
+        params![now, now - 6 * 3_600_000],
+    ) {
+        Ok(n) if n > 0 => log_warn(
+            "SCHEDULER_CLAIM_RECOVERED",
+            format!("{} cron claim basi dijadwalkan ulang", n),
+        ),
+        _ => {}
+    }
+}
+
 /// One scheduler tick: due cron (missed policy), heartbeat, offline queue
 /// retry, retention cleanup, idle consolidation.
 pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
     let now = util::now_ms();
     let mut summary = json!({"ts_ms": now, "cron_ran": [], "cron_skipped": [],
-        "queue_ran": [], "heartbeat": null, "retention": null, "consolidation": null,
+        "cron_claim_lost": [], "queue_ran": [], "queue_claim_lost": [],
+        "heartbeat": null, "retention": null, "consolidation": null,
         "boot_watchdog": null, "update_check": null});
+    recover_stale_claims(db, now);
+    // Learning latar: hanya saat idle/charging (gerbang di learning).
+    summary["learning"] = crate::learning::process_queued_reflections(cfg, secrets, db, paths, 3);
 
     // --- boot watchdog: (re)install at most daily, real installs only ---
     // tick runs in the gateway thread, so this covers gateway start; the
@@ -989,6 +1110,32 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
             if is_once {
                 next = None;
             }
+            if runs > 0 && !process_budget_ok(cfg) {
+                // Belum di-claim: tetap due untuk tick berikutnya.
+                log_warn(
+                    "SCHEDULER_CRON_DEFERRED",
+                    format!("cron '{}' ditunda: process budget penuh", name),
+                );
+                summary["cron_skipped"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id": id, "name": name, "reason": "process_budget"}));
+                continue;
+            }
+            match claim_cron(db, &id, scheduled_for, next, is_once, now, runs > 0) {
+                Claim::Won => {}
+                claim => {
+                    log_warn(
+                        "SCHEDULER_CLAIM_LOST",
+                        format!("cron '{}' tidak di-claim ({:?}); tick/proses lain menang atau DB sibuk", name, claim),
+                    );
+                    summary["cron_claim_lost"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"id": id, "name": name, "claim": format!("{:?}", claim)}));
+                    continue;
+                }
+            }
             if runs == 0 {
                 log_warn(
                     "SCHEDULER_CRON_SKIPPED",
@@ -1029,14 +1176,18 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                     break;
                 }
             }
-            {
-                let conn = db.lock().unwrap();
-                if let Err(e) = conn.execute(
-                    "UPDATE cron_jobs SET last_run_ms=?1, next_run_ms=?2, enabled=?3, status=?4 WHERE id=?5",
-                    params![now, next, if is_once { 0 } else { 1 },
-                            if is_once { "done" } else if last_ok { "scheduled" } else { "error" }, id]) {
-                    log_err("SCHEDULER_CRON_UPDATE_FAILED", "gagal memperbarui status cron", e.to_string());
-                }
+            if runs > 0 {
+                finish_cron(
+                    db,
+                    &id,
+                    if is_once {
+                        "done"
+                    } else if last_ok {
+                        "scheduled"
+                    } else {
+                        "error"
+                    },
+                );
             }
             if runs > 0 && !last_ok {
                 // Kegagalan diumumkan (dedup 1 jam per job); sukses rutin senyap
@@ -1092,6 +1243,7 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
         let mut v = vec![];
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id,kind,payload,attempts FROM queue WHERE status='pending' AND attempts<5 \
+             AND kind NOT IN ('telegram_task','transcription') \
              ORDER BY priority ASC, created_ms ASC LIMIT 10",
         ) {
             if let Ok(it) = stmt.query_map([], |r| Ok(json!({
@@ -1117,11 +1269,21 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
         let id = item["id"].as_str().unwrap_or("").to_string();
         let kind = item["kind"].as_str().unwrap_or("").to_string();
         let attempts = item["attempts"].as_i64().unwrap_or(0);
+        match claim_queue(db, &id, attempts, now) {
+            Claim::Won => {}
+            claim => {
+                summary["queue_claim_lost"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id": id, "kind": kind, "claim": format!("{:?}", claim)}));
+                continue;
+            }
+        }
         let (ok, out) = execute_job(cfg, secrets, db, paths, &kind, payload, "queue");
         let conn = db.lock().unwrap();
         if ok {
             let _ = conn.execute(
-                "UPDATE queue SET status='done', attempts=attempts+1 WHERE id=?1",
+                "UPDATE queue SET status='done', claimed_ms=NULL WHERE id=?1 AND status='running'",
                 params![id],
             );
             log_info("SCHEDULER_QUEUE_DONE", format!("antrean {} selesai", id));
@@ -1129,9 +1291,16 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
             let backoff_ms = (1i64 << attempts.min(6)) * 60_000; // 1m,2m,4m,...
             let mut p = payload.clone();
             p["_next_attempt_ms"] = json!(now + backoff_ms);
+            // attempts sudah naik saat claim; gagal = kembali pending
+            // dengan backoff, atau exhausted bila percobaan habis.
             let _ = conn.execute(
-                "UPDATE queue SET attempts=attempts+1, last_error=?1, payload=?2 WHERE id=?3",
-                params![util::truncate(&out, 500), p.to_string(), id],
+                "UPDATE queue SET status=?1, claimed_ms=NULL, last_error=?2, payload=?3 WHERE id=?4 AND status='running'",
+                params![
+                    if attempts + 1 >= 5 { "failed" } else { "pending" },
+                    util::truncate(&out, 500),
+                    p.to_string(),
+                    id
+                ],
             );
             if attempts + 1 >= 5 {
                 log_err(
@@ -1403,6 +1572,71 @@ mod tests {
         assert!(!id.is_empty());
         let cfg = Config::default();
         assert!(process_budget_ok(&cfg));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn claim_cron_dan_queue_satu_pemenang_nonblocking() {
+        let dir = std::env::temp_dir().join(format!("neko-sched-test-{}", util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(&dir.join("state.sqlite")).unwrap();
+        let id = add_cron(
+            &db,
+            "sekali",
+            "@every 1h",
+            "consolidate",
+            &json!({}),
+            "coalesce",
+        )
+        .unwrap();
+        let scheduled = list_cron(&db)[0]["next_run_ms"].as_i64().unwrap();
+        let now = util::now_ms();
+        assert_eq!(
+            claim_cron(&db, &id, scheduled, Some(now + 3_600_000), false, now, true),
+            Claim::Won
+        );
+        assert_eq!(
+            claim_cron(&db, &id, scheduled, Some(now + 3_600_000), false, now, true),
+            Claim::Lost,
+            "tick kedua ikut menjalankan cron yang sama"
+        );
+        finish_cron(&db, &id, "scheduled");
+        // DB sedang dipegang: claim Busy seketika, bukan menunggu.
+        {
+            let _held = db.lock().unwrap();
+            assert_eq!(claim_queue(&db, "q-x", 0, now), Claim::Busy);
+        }
+        let qid = enqueue(&db, "consolidate", &json!({}), 1, 0);
+        assert_eq!(claim_queue(&db, &qid, 0, now), Claim::Won);
+        assert_eq!(claim_queue(&db, &qid, 0, now), Claim::Lost);
+        // Claim basi dipulihkan.
+        recover_stale_claims(&db, now + 31 * 60_000);
+        assert_eq!(claim_queue(&db, &qid, 1, now), Claim::Won);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn tick_tidak_mencuri_queue_telegram() {
+        let dir = std::env::temp_dir().join(format!("neko-sched-test-{}", util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { home: dir.clone() };
+        let db = crate::store::open(&dir.join("state.sqlite")).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO queue(id,kind,payload,status,created_ms,attempts) VALUES('q-tg','telegram_task','{}','pending',?1,0)",
+                params![util::now_ms()],
+            ).unwrap();
+        }
+        let summary = tick(&Config::default(), &Secrets::default(), &db, &paths);
+        assert!(
+            summary["queue_ran"].as_array().unwrap().is_empty(),
+            "{:?}",
+            summary
+        );
+        let conn = db.lock().unwrap();
+        let status: String = conn
+            .query_row("SELECT status FROM queue WHERE id='q-tg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "pending");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

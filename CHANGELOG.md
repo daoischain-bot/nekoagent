@@ -3,6 +3,25 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.3.0] - 2026-12-19
+
+### Diperbaiki
+
+- Paket P0 review: learning keluar jalur jawaban (antre latar hanya
+  tugas kompleks/gagal/dikoreksi, gerbang idle/charging, anggaran
+  token nyata, eval menguji proposal, create_tool tidak eksekusi
+  otomatis, outcome konsisten).
+- Bash policy token persis, read-only tanpa interpreter, secret
+  terlindungi, screenshot terkunci workspace, browser idle-close
+  per pemilik, Obscura jujur belum tersedia.
+- Ctrl-C pulih dan kedua paksa keluar, paste redraw sekali, lebar
+  sempit dihormati, resume sesi terakhir.
+- Telegram poll tidak memblokir, /stop dan /model nyata, scheduler
+  claim transaksional.
+- Picker tanpa klaim tool palsu, setup jujur, /permissions cabut
+  izin selamanya, MCP recheck hash, delegate irisan subset,
+  restore tolak file luar manifest dan pause cron.
+
 ## [1.2.1] - 2026-12-19
 
 ### Diperbaiki

@@ -201,8 +201,16 @@ fn tar_parse(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 ),
             ));
         }
-        if h[156] == b'0' || h[156] == 0 {
-            files.push((name, data[start..start + size].to_vec()));
+        match h[156] {
+            b'0' | 0 => files.push((name, data[start..start + size].to_vec())),
+            b'5' => {} // entri folder: tidak dibuat, tidak ditulis
+            other => {
+                return Err(err_log(
+                    "BACKUP_TAR_LINK_REJECTED",
+                    "arsip berisi entri non-file (symlink/hardlink/device) yang ditolak",
+                    format!("{} tipe {}", name, other as char),
+                ))
+            }
         }
         off = start + size + ((512 - (size % 512)) % 512);
     }
@@ -457,6 +465,155 @@ fn safe_rel_path(name: &str) -> Option<PathBuf> {
     Some(p)
 }
 
+/// Tujuan restore yang sah. Di luar ini ditolak walau manifest menyebutnya:
+/// arsip hasil backup tidak pernah berisi logs/, updates/, browser-profiles/,
+/// atau file lepas lain di home.
+fn restore_dest_allowed(name: &str) -> bool {
+    matches!(name, "config.toml" | "state.sqlite" | "secrets.toml")
+        || ["memory/", "skills/", "recipes/", "artifacts/"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix) && name.len() > prefix.len())
+}
+
+/// Validasi ketat arsip vs manifest SEBELUM apa pun ditulis (termasuk
+/// dry-run): setiap file arsip harus terdaftar di manifest dengan hash dan
+/// ukuran cocok, tidak ada duplikat, tidak ada file di luar manifest,
+/// dan tujuannya masuk allowlist.
+fn validate_restore_files(manifest: &Value, files: &[(String, Vec<u8>)]) -> Result<usize, String> {
+    use std::collections::BTreeMap;
+    let list = manifest["files"].as_array().ok_or_else(|| {
+        err_log(
+            "RESTORE_MANIFEST_INVALID",
+            "manifest.files harus array",
+            "format tidak dikenal",
+        )
+    })?;
+    let mut expected: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for f in list {
+        let name = f["path"].as_str().unwrap_or("");
+        let sha = f["sha256"].as_str().unwrap_or("");
+        let size = f["size"].as_u64();
+        if name.is_empty() || sha.len() != 64 || size.is_none() {
+            return Err(err_log(
+                "RESTORE_MANIFEST_INVALID",
+                "entri manifest.files wajib berisi path, size, sha256",
+                f.to_string(),
+            ));
+        }
+        if name == "manifest.json" || safe_rel_path(name).is_none() {
+            return Err(err_log(
+                "RESTORE_UNSAFE_PATH",
+                format!("path manifest tidak aman: {}", name),
+                "path di luar home atau manifest itu sendiri",
+            ));
+        }
+        if !restore_dest_allowed(name) {
+            return Err(err_log(
+                "RESTORE_DEST_NOT_ALLOWED",
+                format!("tujuan restore tidak diizinkan: {}", name),
+                "hanya config.toml, state.sqlite, secrets.toml, memory/, skills/, recipes/, artifacts/",
+            ));
+        }
+        if expected
+            .insert(name.to_string(), (sha.to_string(), size.unwrap()))
+            .is_some()
+        {
+            return Err(err_log(
+                "RESTORE_DUPLICATE_ENTRY",
+                format!("entri manifest duplikat: {}", name),
+                "manifest tidak konsisten",
+            ));
+        }
+    }
+    if !expected.contains_key("state.sqlite") {
+        return Err(err_log(
+            "RESTORE_FILE_MISSING",
+            "state.sqlite tidak ada di manifest",
+            "arsip backup selalu berisi state.sqlite",
+        ));
+    }
+    let include_secrets = manifest["include_secrets"].as_bool().unwrap_or(false);
+    if include_secrets != expected.contains_key("secrets.toml") {
+        return Err(err_log(
+            "RESTORE_MANIFEST_INVALID",
+            "include_secrets manifest tidak konsisten dengan daftar file",
+            format!("include_secrets={}", include_secrets),
+        ));
+    }
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+    let mut verified = 0usize;
+    for (name, data) in files {
+        if name == "manifest.json" {
+            if seen.insert(name.clone(), ()).is_some() {
+                return Err(err_log(
+                    "RESTORE_DUPLICATE_ENTRY",
+                    "manifest.json duplikat di arsip",
+                    "arsip tidak konsisten",
+                ));
+            }
+            continue;
+        }
+        if seen.insert(name.clone(), ()).is_some() {
+            return Err(err_log(
+                "RESTORE_DUPLICATE_ENTRY",
+                format!("file duplikat di arsip: {}", name),
+                "arsip tidak konsisten",
+            ));
+        }
+        // File di luar manifest ditolak mentah-mentah, bukan ditulis diam-diam.
+        let (sha, size) = expected.get(name).ok_or_else(|| {
+            err_log(
+                "RESTORE_FILE_NOT_IN_MANIFEST",
+                format!("file {} tidak terdaftar di manifest; restore ditolak", name),
+                "arsip mungkin diubah",
+            )
+        })?;
+        if data.len() as u64 != *size || util::sha256_hex(data) != *sha {
+            return Err(err_log(
+                "RESTORE_HASH_MISMATCH",
+                format!("hash/ukuran {} tidak cocok; arsip rusak/diubah", name),
+                "sha256 mismatch",
+            ));
+        }
+        verified += 1;
+    }
+    if verified != expected.len() {
+        let missing: Vec<&String> = expected.keys().filter(|k| !seen.contains_key(*k)).collect();
+        return Err(err_log(
+            "RESTORE_FILE_MISSING",
+            format!("file manifest hilang dari arsip: {:?}", missing),
+            "manifest tidak terpenuhi",
+        ));
+    }
+    Ok(verified)
+}
+
+/// Tolak menulis lewat symlink yang sudah ada di home (escape tujuan).
+fn reject_symlink_ancestors(home: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = home.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (i, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(err_log(
+                    "RESTORE_SYMLINK_DENIED",
+                    format!("tujuan restore melewati symlink: {}", cur.display()),
+                    "hapus symlink itu manual bila memang disengaja",
+                ));
+            }
+            if i + 1 < comps.len() && !meta.is_dir() {
+                return Err(err_log(
+                    "RESTORE_DEST_NOT_DIR",
+                    format!("tujuan restore bukan folder: {}", cur.display()),
+                    "struktur home tidak konsisten",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn restore(
     cfg: &Config,
     secrets: &Secrets,
@@ -523,31 +680,10 @@ pub fn restore(
             manifest["format"].to_string(),
         ));
     }
-    // verifikasi hash semua file di manifest
-    let mut verified = 0usize;
-    if let Some(list) = manifest["files"].as_array() {
-        for f in list {
-            let name = f["path"].as_str().unwrap_or("");
-            let expect = f["sha256"].as_str().unwrap_or("");
-            match files.iter().find(|(n, _)| n == name) {
-                Some((_, data)) if util::sha256_hex(data) == expect => verified += 1,
-                Some(_) => {
-                    return Err(err_log(
-                        "RESTORE_HASH_MISMATCH",
-                        format!("hash {} tidak cocok; arsip rusak/diubah", name),
-                        "sha256 mismatch",
-                    ))
-                }
-                None => {
-                    return Err(err_log(
-                        "RESTORE_FILE_MISSING",
-                        format!("file {} hilang dari arsip", name),
-                        "manifest tidak terpenuhi",
-                    ))
-                }
-            }
-        }
-    }
+    // Validasi ketat: file di luar manifest, duplikat, tujuan di luar
+    // allowlist, dan hash/ukuran tidak cocok semuanya menolak restore
+    // sebelum snapshot/penulisan apa pun (dry-run pun menolak).
+    let verified = validate_restore_files(&manifest, &files)?;
     let archive_schema = manifest["schema_version"].as_i64().unwrap_or(1);
     let current_schema = schema_version(db);
     if archive_schema > current_schema {
@@ -582,6 +718,21 @@ pub fn restore(
         return Ok(report);
     }
 
+    // Pra-cek tujuan symlink sebelum menulis apa pun (tanpa partial write).
+    for (name, _) in &files {
+        if name == "manifest.json" || name == "secrets.toml" {
+            continue;
+        }
+        let rel = safe_rel_path(name).ok_or_else(|| {
+            err_log(
+                "RESTORE_UNSAFE_PATH",
+                format!("path arsip tidak aman: {}", name),
+                "validasi manifest lolos tapi path tidak aman",
+            )
+        })?;
+        reject_symlink_ancestors(&paths.home, &rel)?;
+    }
+
     // Snapshot keadaan saat ini dulu, agar restore bisa dibatalkan manual.
     let snapshot = paths
         .snapshots()
@@ -606,26 +757,13 @@ pub fn restore(
         let rel = match safe_rel_path(name) {
             Some(r) => r,
             None => {
-                LogRecord::new(
-                    "error",
-                    "backup",
+                return Err(err_log(
                     "RESTORE_UNSAFE_PATH",
-                    format!("path arsip tidak aman dilewati: {}", name),
-                )
-                .emit();
-                continue;
+                    format!("path arsip tidak aman: {}", name),
+                    "restore dibatalkan",
+                ))
             }
         };
-        if name.starts_with("browser-profiles/") {
-            LogRecord::new(
-                "warn",
-                "backup",
-                "RESTORE_BROWSER_PROFILE_SKIPPED",
-                "profil browser dari arsip tidak dipulihkan",
-            )
-            .emit();
-            continue;
-        }
         if name == "secrets.toml" {
             // Secret lama tidak dihidupkan diam-diam: simpan terpisah untuk
             // diperiksa pengguna sebelum mengganti secrets.toml aktif.
@@ -689,6 +827,9 @@ pub fn restore(
         run("UPDATE intents SET status='needs_reconciliation', updated_ms=?1 WHERE status='running'", "intents_unknown");
         run("UPDATE telegram_inbox SET status='skipped_restore', processed_ms=?1 WHERE status='pending'", "telegram_inbox_skipped");
         run("UPDATE tasks SET status='paused', updated_ms=?1 WHERE status IN ('running','executing_tools','calling_model')", "tasks_paused");
+        // Cron dari masa lalu tidak boleh langsung jalan setelah restore:
+        // pause semuanya, user mengaktifkan lagi secara sadar.
+        run("UPDATE cron_jobs SET enabled=0, status='paused_restore' WHERE enabled=1 AND ?1 IS NOT NULL", "cron_paused");
         match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
             Ok(ref s) if s == "ok" => {}
             Ok(s) => {
@@ -720,9 +861,13 @@ pub fn restore(
     let mut out = report;
     out["written"] = json!(written);
     out["snapshot"] = snap["path"].clone();
+    let cron_paused = neutralized["cron_paused"].as_i64().unwrap_or(0);
     out["neutralized"] = neutralized;
     out["secrets_pending"] = json!(secrets_pending);
     out["restart_required"] = json!(true);
+    if cron_paused > 0 {
+        out["cron_hint"] = json!("semua cron dari arsip dipause (enabled=0, status=paused_restore) agar tidak langsung jalan setelah restore; tinjau daftar cron lalu aktifkan lagi yang memang diinginkan");
+    }
     if secrets_pending.is_some() {
         out["hint"] = json!("secrets dari arsip disimpan di secrets.restored.toml (0600), tidak menimpa secrets.toml aktif; periksa lalu ganti manual bila yakin");
     }
@@ -1078,6 +1223,8 @@ mod tests {
             let conn = db.lock().unwrap();
             conn.execute("INSERT INTO approvals(nonce,task_id,action_hash,tool,summary,status,created_ms,expires_ms) \
                           VALUES('n1','t1','h','shell','uji','pending',0,9999999999999)", []).unwrap();
+            conn.execute("INSERT INTO cron_jobs(id,name,schedule,kind,payload,enabled,missed_policy,next_run_ms,status) \
+                          VALUES('c1','uji','@every 1m','task','{}',1,'coalesce',0,'scheduled')", []).unwrap();
         }
         let archive = paths.home.join("arsip.tar.gz.enc");
         let made = backup(
@@ -1134,6 +1281,120 @@ mod tests {
             })
             .unwrap();
         assert_eq!(status, "expired");
+        // cron dari arsip dipause, tidak langsung jalan setelah restore
+        let (enabled, cron_status): (i64, String) = conn
+            .query_row(
+                "SELECT enabled,status FROM cron_jobs WHERE id='c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        assert_eq!(cron_status, "paused_restore");
+        assert!(done["neutralized"]["cron_paused"].as_i64().unwrap_or(0) >= 1);
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    fn craft_archive(
+        dir: &Path,
+        name: &str,
+        manifest_files: &[(&str, &[u8])],
+        tar_files: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let manifest = json!({
+            "format": "neko-backup-1",
+            "app_version": "1.0.0",
+            "schema_version": 1,
+            "created_ms": 0,
+            "include_secrets": manifest_files.iter().any(|(n, _)| *n == "secrets.toml"),
+            "browser_profile_included": false,
+            "encrypted": false,
+            "files": manifest_files.iter().map(|(n, d)| json!({
+                "path": n, "size": d.len(), "sha256": util::sha256_hex(d),
+            })).collect::<Vec<_>>(),
+        });
+        let mut tar = Vec::new();
+        tar_write(
+            &mut tar,
+            "manifest.json",
+            &serde_json::to_vec_pretty(&manifest).unwrap(),
+        );
+        for (n, d) in tar_files {
+            tar_write(&mut tar, n, d);
+        }
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+        let mut gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap();
+        }
+        let out = dir.join(name);
+        std::fs::write(&out, gz).unwrap();
+        out
+    }
+
+    #[test]
+    fn restore_rejects_files_outside_manifest() {
+        let paths = temp_paths("outside-manifest");
+        let cfg = Config::default();
+        let secrets = Secrets::default();
+        paths.ensure_all(&cfg);
+        save_config(&paths, &cfg).unwrap();
+        let db = crate::store::open(&paths.db()).unwrap();
+        let db_bytes: &[u8] = b"sqlite-palsu";
+
+        // file ekstra di tar yang tidak ada di manifest: tolak, jangan tulis
+        let archive = craft_archive(
+            &paths.home,
+            "extra.tar.gz",
+            &[("state.sqlite", db_bytes)],
+            &[("state.sqlite", db_bytes), ("memory/evil.txt", b"jahat")],
+        );
+        let e = restore(&cfg, &secrets, &db, &paths, &archive, true, None).unwrap_err();
+        assert!(e.contains("arsip mungkin diubah"), "{}", e);
+        assert!(restore(&cfg, &secrets, &db, &paths, &archive, false, None).is_err());
+        assert!(!paths.home.join("memory/evil.txt").exists());
+
+        // tujuan di luar allowlist walau manifest menyebutnya: tolak
+        for dest in [
+            "logs/evil.txt",
+            "browser-profiles/p/Default/Cookies",
+            "updates/neko",
+            "evil.sh",
+        ] {
+            let archive = craft_archive(
+                &paths.home,
+                "dest.tar.gz",
+                &[("state.sqlite", db_bytes), (dest, b"x")],
+                &[("state.sqlite", db_bytes), (dest, b"x")],
+            );
+            let e = restore(&cfg, &secrets, &db, &paths, &archive, true, None).unwrap_err();
+            assert!(
+                e.contains("hanya config.toml") || e.contains("path di luar home"),
+                "{} -> {}",
+                dest,
+                e
+            );
+        }
+
+        // duplikat di tar: tolak
+        let archive = craft_archive(
+            &paths.home,
+            "dup.tar.gz",
+            &[("state.sqlite", db_bytes)],
+            &[("state.sqlite", db_bytes), ("state.sqlite", db_bytes)],
+        );
+        assert!(restore(&cfg, &secrets, &db, &paths, &archive, true, None).is_err());
+
+        // hash tidak cocok: tolak
+        let archive = craft_archive(
+            &paths.home,
+            "hash.tar.gz",
+            &[("state.sqlite", db_bytes)],
+            &[("state.sqlite", b"berbeda!")],
+        );
+        assert!(restore(&cfg, &secrets, &db, &paths, &archive, true, None).is_err());
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 

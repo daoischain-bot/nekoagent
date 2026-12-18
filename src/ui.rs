@@ -47,6 +47,15 @@ pub fn theme() -> Theme {
 pub fn color_enabled() -> bool {
     std::env::var("NO_COLOR").is_err() && std::io::stdout().is_terminal()
 }
+/// Lebar terminal apa adanya: layar <30 kolom (HP sempit / split-screen)
+/// dihormati, bukan diganti 72 yang meluber. Lantai 10 hanya agar geometri
+/// kotak/editor tetap masuk akal di lebar absurd.
+pub fn term_width_from(cols: Option<usize>, columns_env: Option<usize>) -> usize {
+    cols.filter(|n| *n > 0)
+        .or_else(|| columns_env.filter(|n| *n > 0))
+        .map(|n| n.clamp(10, 100))
+        .unwrap_or(72)
+}
 pub fn term_width() -> usize {
     #[repr(C)]
     struct Winsize {
@@ -55,24 +64,25 @@ pub fn term_width() -> usize {
         ws_xpixel: u16,
         ws_ypixel: u16,
     }
-    let mut ws = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col >= 30 {
-        return (ws.ws_col as usize).min(100);
-    }
-    if let Ok(c) = std::env::var("COLUMNS") {
-        if let Ok(n) = c.parse::<usize>() {
-            if n >= 30 {
-                return n.min(100);
-            }
+    let mut cols = None;
+    // stdout bisa di-pipe sementara stdin/stderr masih terminal.
+    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
+        let mut ws = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 {
+            cols = Some(ws.ws_col as usize);
+            break;
         }
     }
-    72
+    let env = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|c| c.parse::<usize>().ok());
+    term_width_from(cols, env)
 }
 fn paint(code: &str, s: &str) -> String {
     if color_enabled() {
@@ -155,24 +165,42 @@ pub fn visible_len(s: &str) -> usize {
     n
 }
 pub fn ellipsize(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if visible_len(s) <= max {
         return s.to_string();
     }
-    if max <= 1 {
+    if max == 1 {
         return "…".into();
     }
-    let head = (max - 1) / 2;
-    let tail = max - 1 - head;
-    let chars: Vec<char> = s.chars().collect();
-    format!(
-        "{}…{}",
-        chars[..head].iter().collect::<String>(),
-        chars[chars.len() - tail..].iter().collect::<String>()
-    )
+    let head_w = (max - 1) / 2;
+    let tail_w = max - 1 - head_w;
+    let mut head = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        if used + char_width(c) > head_w {
+            break;
+        }
+        used += char_width(c);
+        head.push(c);
+    }
+    let mut tail_chars: Vec<char> = Vec::new();
+    let mut used = 0;
+    for c in s.chars().rev() {
+        if used + char_width(c) > tail_w {
+            break;
+        }
+        used += char_width(c);
+        tail_chars.push(c);
+    }
+    tail_chars.reverse();
+    format!("{}…{}", head, tail_chars.iter().collect::<String>())
 }
 
 pub fn wrap(s: &str, width: usize, indent: &str) -> String {
-    let avail = width.saturating_sub(indent.chars().count()).max(10);
+    // Lebar sempit (<30) dihormati persis: tidak ada lantai 10 yang meluber.
+    let avail = width.saturating_sub(visible_len(indent)).max(1);
     let mut lines = Vec::new();
     for para in s.lines() {
         if para.is_empty() {
@@ -180,25 +208,54 @@ pub fn wrap(s: &str, width: usize, indent: &str) -> String {
             continue;
         }
         let mut cur = String::new();
+        let mut cur_w = 0usize;
         for word in para.split_whitespace() {
-            if cur.is_empty() {
-                if word.chars().count() > avail {
-                    let mut rest = word;
-                    while rest.chars().count() > avail {
-                        let cut: String = rest.chars().take(avail).collect();
-                        lines.push(format!("{}{}", indent, cut));
-                        rest = &rest[cut.len()..];
+            let mut rest = word;
+            loop {
+                let sep = if cur.is_empty() { 0 } else { 1 };
+                let room = avail.saturating_sub(cur_w + sep);
+                if visible_len(rest) <= room {
+                    if sep == 1 {
+                        cur.push(' ');
+                        cur_w += 1;
                     }
-                    cur = rest.to_string();
-                } else {
-                    cur = word.to_string();
+                    cur.push_str(rest);
+                    cur_w += visible_len(rest);
+                    break;
                 }
-            } else if cur.chars().count() + 1 + word.chars().count() <= avail {
-                cur.push(' ');
-                cur.push_str(word);
-            } else {
+                if room == 0 {
+                    lines.push(format!("{}{}", indent, cur));
+                    cur = String::new();
+                    cur_w = 0;
+                    continue;
+                }
+                // Kata lebih panjang dari sisa baris: pecah di batas lebar.
+                if sep == 1 {
+                    cur.push(' ');
+                }
+                let mut taken = String::new();
+                let mut taken_w = 0;
+                for c in rest.chars() {
+                    if taken_w + char_width(c) > room {
+                        break;
+                    }
+                    taken_w += char_width(c);
+                    taken.push(c);
+                }
+                if taken.is_empty() {
+                    // Satu karakter lebar-2 di ruang 1: taruh apa adanya
+                    // di baris sendiri daripada loop tak berujung.
+                    let c = rest.chars().next().unwrap();
+                    taken.push(c);
+                }
+                cur.push_str(&taken);
                 lines.push(format!("{}{}", indent, cur));
-                cur = word.to_string();
+                cur = String::new();
+                cur_w = 0;
+                rest = &rest[taken.len()..];
+                if rest.is_empty() {
+                    break;
+                }
             }
         }
         if !cur.is_empty() {
@@ -244,7 +301,7 @@ pub fn header_tokens(
     };
     let w = term_width();
     let mut parts = vec![
-        ellipsize(model, w.saturating_sub(24).max(8)),
+        ellipsize(model, w.saturating_sub(24).clamp(4, w)),
         mode_id.to_string(),
     ];
     if let Some(b) = battery {
@@ -284,7 +341,7 @@ pub fn tool_card(ok: bool, label: &str, dur: Option<Duration>) -> String {
         .map(|x| format!("  {:.1}s", x.as_secs_f32()))
         .unwrap_or_default();
     let clean = crate::log::redact(label);
-    let max = term_width().saturating_sub(8 + d.len()).max(10);
+    let max = term_width().saturating_sub(8 + d.len()).max(1);
     let shown = ellipsize(clean.lines().next().unwrap_or(""), max);
     if ok {
         format!(
@@ -305,7 +362,7 @@ pub fn tool_running(label: &str) -> String {
         cyan("◐"),
         cyan(&ellipsize(
             &crate::log::redact(label),
-            term_width().saturating_sub(8).max(10)
+            term_width().saturating_sub(8).max(1)
         ))
     )
 }
@@ -332,7 +389,10 @@ fn notify(icon: &str, msg: &str, action: Option<&str>, color: fn(&str) -> String
         out.push_str(&format!("\n{}", color(line)));
     }
     if let Some(a) = action {
-        out.push_str(&format!("\n{}", cyan(&format!("→ {}", a))));
+        out.push_str(&format!(
+            "\n{}",
+            cyan(&wrap(&format!("→ {}", a), term_width(), "  "))
+        ));
     }
     out
 }
@@ -368,15 +428,20 @@ fn strip_leading_icons(s: &str) -> &str {
 }
 
 fn boxed(title: &str, body: &[String], color: fn(&str) -> String) -> String {
+    boxed_width(title, body, color, term_width())
+}
+fn boxed_width(title: &str, body: &[String], color: fn(&str) -> String, width: usize) -> String {
     // Geometri satu lebar w untuk semua baris: ╭─ judul ─╮ / │ isi │ / ╰─╯.
-    let w = term_width().clamp(20, 72);
+    // Lebar <30 dihormati (lantai 10), tidak dipaksa 20.
+    let w = width.clamp(10, 72);
     let inner = w.saturating_sub(4);
     let pad = |s: &str| -> String {
         let gap = inner.saturating_sub(visible_len(s));
         format!("{}{}", s, " ".repeat(gap))
     };
     let mut out = String::new();
-    let mut title_lines: Vec<String> = wrap(title, inner, "")
+    // Baris judul pertama muat di "╭─ … ─╮": judul maks w-5.
+    let mut title_lines: Vec<String> = wrap(title, w.saturating_sub(5).max(1), "")
         .lines()
         .map(|l| l.to_string())
         .collect();
@@ -385,7 +450,6 @@ fn boxed(title: &str, body: &[String], color: fn(&str) -> String) -> String {
     }
     for (i, tl) in title_lines.iter().enumerate() {
         if i == 0 {
-            // "╭─ " + judul + " " + garis + "╮" == w persis.
             let dashes = w.saturating_sub(5 + visible_len(tl));
             out.push_str(&format!(
                 "{}\n",
@@ -408,13 +472,54 @@ fn boxed(title: &str, body: &[String], color: fn(&str) -> String) -> String {
     out.push_str(&color(&format!("╰{}╯", "─".repeat(w - 2))));
     out
 }
+
+/// Ringkasan approval: buang boilerplate agent (catatan redaksi/hash),
+/// baris kosong, dan potong tengah bila sangat panjang — pemotongan
+/// dinyatakan eksplisit, awal+akhir aksi tetap terlihat.
+pub fn compact_approval(action: &str, max_chars: usize) -> String {
+    let clean = crate::log::redact(action);
+    let mut lines: Vec<String> = Vec::new();
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.contains("Rahasia di dalam aksi disamarkan")
+            || t.contains("hash persetujuan mencakup")
+            || t.contains("hash mencakup seluruh aksi")
+        {
+            continue;
+        }
+        lines.push(t.to_string());
+    }
+    if lines.is_empty() {
+        lines.push("(aksi tanpa rincian)".into());
+    }
+    let joined = lines.join("\n");
+    let max_chars = max_chars.max(60);
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let note = format!(
+        "\n…[{} karakter di tengah tidak ditampilkan; tolak bila ragu]…\n",
+        joined.chars().count() - max_chars
+    );
+    let budget = max_chars.saturating_sub(note.chars().count()).max(20);
+    let head_n = budget * 2 / 3;
+    let tail_n = budget - head_n;
+    let head: String = joined.chars().take(head_n).collect();
+    let tail: String = joined
+        .chars()
+        .skip(joined.chars().count() - tail_n)
+        .collect();
+    format!("{}{}{}", head.trim_end(), note, tail.trim_start())
+}
 pub fn approval_box(action: &str, risk: &str) -> String {
     boxed(
-        "⚠ Agent mau menjalankan:",
+        "⚠ Perlu persetujuan",
         &[
-            crate::log::redact(action),
+            compact_approval(action, 500),
             format!("Risiko: {}", risk),
-            "[1] Sekali   [2] Selamanya   [3] Tolak".into(),
+            "[1] Sekali  [2] Selamanya*  [3] Tolak".into(),
+            "*hanya aksi persis ini".into(),
         ],
         amber,
     )
@@ -437,7 +542,10 @@ pub fn prompt() -> String {
     format!("{} {} ", green("neko"), green("›"))
 }
 pub fn footer() -> String {
-    if term_width() < 44 {
+    let w = term_width();
+    if w < 24 {
+        gray("/model  /exit")
+    } else if w < 44 {
         gray("/model  /status  /exit")
     } else {
         gray("/model  /status  /logs  /exit")
@@ -541,7 +649,7 @@ impl MarkdownStream {
             buf: String::new(),
             in_code: false,
             printed_any: false,
-            width: width.max(10),
+            width: width.max(1),
             col: 0,
             line_started: false,
             batch: false,
@@ -640,7 +748,7 @@ impl MarkdownStream {
                     self.col += visible_len(rest);
                     break;
                 }
-                if avail >= 4 {
+                if avail >= 1 {
                     // Kata panjang dipecah di batas lebar.
                     if sep == 1 {
                         out.push(' ');
@@ -654,6 +762,10 @@ impl MarkdownStream {
                         }
                         wsum += char_width(c);
                         taken.push(c);
+                    }
+                    if taken.is_empty() {
+                        // Karakter lebar-2 di ruang 1: paksa satu karakter.
+                        taken.push(rest.chars().next().unwrap());
                     }
                     out.push_str(&taken);
                     out.push('\n');
@@ -687,22 +799,39 @@ impl MarkdownStream {
             };
         }
         if self.in_code {
-            return format!("{} {}", gray("│"), highlight_code(line));
+            let room = self.width.saturating_sub(2).max(1);
+            return wrap(line, room, "")
+                .lines()
+                .map(|l| format!("{} {}", gray("│"), highlight_code(l)))
+                .collect::<Vec<_>>()
+                .join("\n");
         }
         if let Some(h) = t.strip_prefix("# ") {
-            return green(h);
+            return green(&wrap(h, self.width, ""));
         }
         if let Some(h) = t.strip_prefix("## ") {
-            return green(h);
+            return green(&wrap(h, self.width, ""));
         }
         if let Some(h) = t.strip_prefix("### ") {
-            return cyan(h);
+            return cyan(&wrap(h, self.width, ""));
         }
         if t.starts_with("- ") || t.starts_with("* ") {
-            return format!("  {} {}", cyan("•"), inline_md(&t[2..]));
+            let body = wrap(&inline_md(&t[2..]), self.width.saturating_sub(4).max(1), "");
+            return body
+                .lines()
+                .enumerate()
+                .map(|(i, l)| {
+                    if i == 0 {
+                        format!("  {} {}", cyan("•"), l)
+                    } else {
+                        format!("    {}", l)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
         }
         if t.starts_with('|') {
-            return cyan(line);
+            return cyan(&ellipsize(line, self.width));
         }
         if t.starts_with('+') || t.starts_with('-') && t.len() > 1 && t.as_bytes()[1] == b' ' {
             return render_diff(line);
@@ -727,7 +856,7 @@ impl Spinner {
     pub fn start(label: &str) -> Spinner {
         let stop = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
-        let handle = if color_enabled() {
+        let handle = if std::io::stdout().is_terminal() {
             let stop2 = stop.clone();
             let label = label.to_string();
             Some(std::thread::spawn(move || {
@@ -744,7 +873,7 @@ impl Spinner {
                     i += 1;
                     std::thread::sleep(Duration::from_millis(90));
                 }
-                print!("\r{}\r", " ".repeat(60));
+                print!("\r\x1b[K");
                 let _ = std::io::stdout().flush();
             }))
         } else {
@@ -786,6 +915,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/skills",
     "/memory",
     "/cron",
+    "/permissions",
     "/exit",
 ];
 pub fn complete_slash(input: &str) -> Option<String> {
@@ -817,6 +947,32 @@ pub fn complete_slash(input: &str) -> Option<String> {
 }
 pub struct LineEditor {
     pub history: Vec<String>,
+    ctrl_c_armed: bool,
+}
+
+/// Aksi Ctrl-C di editor: pertama membatalkan baris / mengosongkan,
+/// kedua beruntun di baris kosong keluar dari chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtrlCAction {
+    CancelLine,
+    Exit,
+}
+pub fn ctrl_c_editor_action(buf_empty: bool, armed: bool) -> CtrlCAction {
+    if buf_empty && armed {
+        CtrlCAction::Exit
+    } else {
+        CtrlCAction::CancelLine
+    }
+}
+
+/// Redraw editor: selama bracketed paste tidak redraw per karakter
+/// (sekali di PasteEnd); paste tanpa bracket dideteksi dari input yang
+/// masih mengantre di stdin, redraw ditunda sampai antrean habis.
+pub fn should_redraw(paste: bool, paste_just_ended: bool, input_ready: bool) -> bool {
+    if paste && !paste_just_ended {
+        return false;
+    }
+    !input_ready
 }
 impl Default for LineEditor {
     fn default() -> Self {
@@ -838,7 +994,10 @@ impl LineEditor {
                 }
             }
         }
-        LineEditor { history }
+        LineEditor {
+            history,
+            ctrl_c_armed: false,
+        }
     }
     fn save_history(&self) {
         if let Some(path) = history_path() {
@@ -892,8 +1051,15 @@ impl LineEditor {
         let mut saved = String::new();
         let mut prev_rows = 1usize;
         let redraw = |buf: &[char], cursor: usize, prev_rows: &mut usize| {
-            let w = term_width().max(10);
-            let text: String = buf.iter().collect();
+            let w = term_width();
+            let text: String = buf
+                .iter()
+                .map(|c| match c {
+                    '\n' => '⏎',
+                    '\t' => ' ',
+                    c => *c,
+                })
+                .collect();
             let total = visible_len(prompt_str) + visible_len(&text);
             let rows = (total / w) + 1;
             print!("\r");
@@ -918,13 +1084,16 @@ impl LineEditor {
             *prev_rows = rows;
         };
         redraw(&buf, cursor, &mut prev_rows);
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
+        let mut lock = stdin_unbuffered();
         let mut paste = false;
         let result = loop {
             let Some(ev) = read_key(&mut lock) else {
                 break None;
             };
+            if ev != Key::CtrlC {
+                self.ctrl_c_armed = false;
+            }
+            let paste_just_ended = ev == Key::PasteEnd;
             match ev {
                 Key::Enter if !paste => {
                     print!("\r\n");
@@ -934,10 +1103,21 @@ impl LineEditor {
                     buf.insert(cursor, '\n');
                     cursor += 1;
                 }
-                Key::CtrlC => {
-                    print!("^C\r\n");
-                    break Some(String::new());
-                }
+                Key::CtrlC => match ctrl_c_editor_action(buf.is_empty(), self.ctrl_c_armed) {
+                    CtrlCAction::Exit => {
+                        print!("^C\r\n");
+                        self.ctrl_c_armed = false;
+                        break None;
+                    }
+                    CtrlCAction::CancelLine => {
+                        print!("^C\r\n");
+                        if buf.is_empty() {
+                            print!("Ctrl-C sekali lagi untuk keluar.\r\n");
+                        }
+                        self.ctrl_c_armed = true;
+                        break Some(String::new());
+                    }
+                },
                 Key::CtrlD => {
                     if buf.is_empty() {
                         print!("\r\n");
@@ -1035,14 +1215,17 @@ impl LineEditor {
                         hist_idx = None;
                     }
                 }
-                Key::Unknown => {}
+                Key::Escape | Key::Unknown => {}
             }
-            redraw(&buf, cursor, &mut prev_rows);
+            if should_redraw(paste, paste_just_ended, stdin_ready(0)) {
+                redraw(&buf, cursor, &mut prev_rows);
+            }
         };
         print!("\x1b[?2004l");
         let _ = std::io::stdout().flush();
         if let Some(ref s) = result {
-            let t = s.trim();
+            let t = s.trim().replace('\n', " ");
+            let t = t.trim();
             if !t.is_empty() && self.history.last().map(|h| h.as_str()) != Some(t) {
                 self.history.push(t.to_string());
                 self.save_history();
@@ -1088,6 +1271,111 @@ pub fn clear_line() {
     }
 }
 
+// --- registry termios untuk handler sinyal ---
+// Guard terluar mencatat keadaan terminal yang harus dipulihkan; handler
+// Ctrl-C/SIGTERM di main memanggil restore_terminal() sebelum _exit,
+// supaya proses yang dipaksa keluar tidak meninggalkan terminal raw /
+// echo mati. Penyimpanan atomik agar aman dibaca dari handler sinyal.
+use std::sync::atomic::AtomicUsize;
+static TERM_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static TERM_SAVED: AtomicBool = AtomicBool::new(false);
+static TERM_FIELDS: [std::sync::atomic::AtomicU32; 15] = [
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+fn termios_fields(t: &Termios) -> [u32; 15] {
+    let mut f = [0u32; 15];
+    f[0] = t.c_iflag;
+    f[1] = t.c_oflag;
+    f[2] = t.c_cflag;
+    f[3] = t.c_lflag;
+    f[4] = t.c_line as u32;
+    for i in 0..8 {
+        f[5 + i] = u32::from_le_bytes([
+            t.c_cc[i * 4],
+            t.c_cc[i * 4 + 1],
+            t.c_cc[i * 4 + 2],
+            t.c_cc[i * 4 + 3],
+        ]);
+    }
+    f[13] = t.c_ispeed;
+    f[14] = t.c_ospeed;
+    f
+}
+fn termios_from_fields(f: [u32; 15]) -> Termios {
+    let mut cc = [0u8; 32];
+    for i in 0..8 {
+        cc[i * 4..i * 4 + 4].copy_from_slice(&f[5 + i].to_le_bytes());
+    }
+    Termios {
+        c_iflag: f[0],
+        c_oflag: f[1],
+        c_cflag: f[2],
+        c_lflag: f[3],
+        c_line: f[4] as u8,
+        c_cc: cc,
+        c_ispeed: f[13],
+        c_ospeed: f[14],
+    }
+}
+fn term_register(restore_to: &Termios) {
+    if TERM_DEPTH.fetch_add(1, Ordering::SeqCst) == 0 {
+        for (slot, v) in TERM_FIELDS.iter().zip(termios_fields(restore_to)) {
+            slot.store(v, Ordering::SeqCst);
+        }
+        TERM_SAVED.store(true, Ordering::SeqCst);
+    }
+}
+fn term_unregister() {
+    if TERM_DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
+        TERM_SAVED.store(false, Ordering::SeqCst);
+    }
+}
+/// Pulihkan terminal ke keadaan sebelum guard terluar. Aman dipanggil
+/// dari handler sinyal (tcsetattr/write/isatty async-signal-safe).
+pub fn restore_terminal() {
+    if TERM_SAVED.load(Ordering::SeqCst) {
+        let mut f = [0u32; 15];
+        for (i, slot) in TERM_FIELDS.iter().enumerate() {
+            f[i] = slot.load(Ordering::SeqCst);
+        }
+        let t = termios_from_fields(f);
+        unsafe { tcsetattr(0, 0, &t) };
+    }
+    unsafe {
+        if libc::isatty(1) == 1 {
+            // Matikan bracketed paste + baris baru bersih.
+            let msg = b"\x1b[?2004l\r\n";
+            libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len());
+        }
+    }
+}
+fn blank_termios() -> Termios {
+    Termios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_line: 0,
+        c_cc: [0; 32],
+        c_ispeed: 0,
+        c_ospeed: 0,
+    }
+}
+
 /// Matikan echo stdin selama operasi blocking (turn chat, fetch/probe
 /// model): ketikan user saat menunggu tidak mengotori output, dan antrean
 /// input dibuang saat selesai agar tidak bocor ke prompt berikutnya.
@@ -1100,19 +1388,11 @@ impl NoEchoGuard {
         if !std::io::stdin().is_terminal() {
             return NoEchoGuard { orig: None };
         }
-        let mut orig = Termios {
-            c_iflag: 0,
-            c_oflag: 0,
-            c_cflag: 0,
-            c_lflag: 0,
-            c_line: 0,
-            c_cc: [0; 32],
-            c_ispeed: 0,
-            c_ospeed: 0,
-        };
+        let mut orig = blank_termios();
         if unsafe { tcgetattr(0, &mut orig) } != 0 {
             return NoEchoGuard { orig: None };
         }
+        term_register(&orig);
         let mut quiet = orig;
         quiet.c_lflag &= !0x0008; // ECHO mati, ICANON + ISIG tetap
         unsafe { tcsetattr(0, 0, &quiet) };
@@ -1127,6 +1407,7 @@ impl Drop for NoEchoGuard {
                 tcflush(0, 0); // TCIFLUSH
                 tcsetattr(0, 0, &orig);
             }
+            term_unregister();
         }
     }
 }
@@ -1141,21 +1422,13 @@ impl EchoGuard {
         if !std::io::stdin().is_terminal() {
             return EchoGuard { orig: None };
         }
-        let mut orig = Termios {
-            c_iflag: 0,
-            c_oflag: 0,
-            c_cflag: 0,
-            c_lflag: 0,
-            c_line: 0,
-            c_cc: [0; 32],
-            c_ispeed: 0,
-            c_ospeed: 0,
-        };
+        let mut orig = blank_termios();
         if unsafe { tcgetattr(0, &mut orig) } != 0 {
             return EchoGuard { orig: None };
         }
+        term_register(&orig);
         let mut loud = orig;
-        loud.c_lflag |= 0x0008 | 0x0002; // ECHO + ICANON
+        loud.c_lflag |= 0x0001 | 0x0008 | 0x0002; // ISIG + ECHO + ICANON
         unsafe {
             tcflush(0, 0);
             tcsetattr(0, 0, &loud);
@@ -1170,6 +1443,7 @@ impl Drop for EchoGuard {
                 tcflush(0, 0);
                 tcsetattr(0, 0, &orig);
             }
+            term_unregister();
         }
     }
 }
@@ -1178,31 +1452,60 @@ pub struct RawGuard {
 }
 impl RawGuard {
     pub fn enter() -> Option<RawGuard> {
-        let mut orig = Termios {
-            c_iflag: 0,
-            c_oflag: 0,
-            c_cflag: 0,
-            c_lflag: 0,
-            c_line: 0,
-            c_cc: [0; 32],
-            c_ispeed: 0,
-            c_ospeed: 0,
-        };
+        let mut orig = blank_termios();
         if unsafe { tcgetattr(0, &mut orig) } != 0 {
             return None;
         }
+        // Pulihkan ke keadaan sane (echo+canonical+ISIG) walau terminal
+        // masuk dalam keadaan raw rusak dari proses sebelumnya.
+        let mut restore = orig;
+        restore.c_lflag |= 0x0001 | 0x0002 | 0x0008; // ISIG|ICANON|ECHO
+        restore.c_oflag |= 0x0001; // OPOST
+        restore.c_iflag |= 0x0100; // ICRNL
+        term_register(&restore);
         let mut raw = orig;
-        raw.c_lflag &= !(0x0002 | 0x0008);
-        raw.c_cc[6] = 1;
-        raw.c_cc[5] = 0;
+        // ISIG mati: Ctrl-C dibaca sebagai byte 3 dan ditangani editor/
+        // picker sendiri (batal), bukan SIGINT yang _exit meninggalkan
+        // terminal raw tanpa echo.
+        raw.c_lflag &= !(0x0001 | 0x0002 | 0x0008 | 0x8000); // ISIG|ICANON|ECHO|IEXTEN
+        raw.c_iflag &= !(0x0400 | 0x0100); // IXON|ICRNL
+        raw.c_oflag &= !0x0001; // OPOST: \r\n ditulis eksplisit
+        raw.c_cc[6] = 1; // VMIN
+        raw.c_cc[5] = 0; // VTIME
         unsafe { tcsetattr(0, 0, &raw) };
-        Some(RawGuard { orig })
+        Some(RawGuard { orig: restore })
     }
 }
 impl Drop for RawGuard {
     fn drop(&mut self) {
         unsafe { tcsetattr(0, 0, &self.orig) };
+        term_unregister();
     }
+}
+
+/// Stdin tanpa buffer userspace: StdinLock (BufReader) menelan paste
+/// ke buffer-nya sehingga poll fd terlihat kosong, bracketed paste
+/// tidak dikenali, dan redraw terjadi per karakter.
+fn stdin_unbuffered() -> std::fs::File {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::dup(0) };
+    if fd < 0 {
+        // Fallback: fd 0 langsung (jangan tutup dua kali tidak masalah
+        // untuk sisa umur proses editor).
+        return unsafe { std::fs::File::from_raw_fd(0) };
+    }
+    unsafe { std::fs::File::from_raw_fd(fd) }
+}
+
+/// Ada input mengantre di stdin? (poll, tidak memblokir lama)
+pub fn stdin_ready(timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 #[derive(PartialEq)]
 enum Key {
@@ -1225,6 +1528,7 @@ enum Key {
     CtrlW,
     PasteStart,
     PasteEnd,
+    Escape,
     Char(char),
     Unknown,
 }
@@ -1246,6 +1550,11 @@ fn read_key(lock: &mut impl Read) -> Option<Key> {
         127 | 8 => Key::Backspace,
         b'\t' => Key::Tab,
         27 => {
+            // Esc sendirian (picker batal) tidak boleh menggantung
+            // menunggu byte berikutnya.
+            if !stdin_ready(30) {
+                return Some(Key::Escape);
+            }
             let mut seq = [0u8; 1];
             if lock.read(&mut seq).is_err() {
                 return Some(Key::Unknown);
@@ -1321,6 +1630,46 @@ fn read_key(lock: &mut impl Read) -> Option<Key> {
     })
 }
 
+/// Config khusus fetch daftar model: timeout pendek + tanpa retry,
+/// supaya picker tidak menggantung menit-menitan di provider lambat.
+/// Config asli tidak diubah.
+pub fn model_fetch_cfg(p: &crate::config::ProviderCfg) -> crate::config::ProviderCfg {
+    let mut c = p.clone();
+    c.timeout_seconds = c.timeout_seconds.clamp(3, 8);
+    c.max_retries = 0;
+    c
+}
+/// Ambil daftar model dengan spinner + echo mati. Gagal/kosong adalah
+/// urusan pemanggil: tawarkan ketik model manual.
+pub fn fetch_models(
+    p: &crate::config::ProviderCfg,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, crate::types::ProviderError> {
+    let cfg = model_fetch_cfg(p);
+    let fetched = {
+        let _quiet = NoEchoGuard::enter();
+        let spinner = Spinner::start("mengambil daftar model");
+        let r = crate::provider::list_models(&cfg, api_key, &[]);
+        drop(spinner);
+        r
+    };
+    clear_line();
+    fetched
+}
+
+/// Satu baris picker. Tanpa klaim kemampuan: daftar model dari provider
+/// tidak membuktikan tool-calling model itu (probe yang membuktikan).
+pub fn model_picker_line(selected: bool, display: &str, active: bool, width: usize) -> String {
+    let aktif = if active { "  aktif" } else { "" };
+    let room = width.saturating_sub(2 + visible_len(aktif)).max(1);
+    format!(
+        "{} {}{}",
+        if selected { ">" } else { " " },
+        ellipsize(display, room),
+        aktif
+    )
+}
+
 /// Pilih model: ketik untuk cari, panah pilih, Enter pakai, Esc batal.
 /// Non-TTY: terima nomor/nama/filter dari satu baris.
 pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<String> {
@@ -1374,8 +1723,7 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
     let mut query = String::new();
     let mut sel = models.iter().position(|m| m == current).unwrap_or(0);
     let mut prev_lines = 0usize;
-    let stdin = std::io::stdin();
-    let mut lock = stdin.lock();
+    let mut lock = stdin_unbuffered();
     loop {
         let hits: Vec<usize> = models
             .iter()
@@ -1391,20 +1739,18 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
             out.push_str(&format!("\x1b[{}A", prev_lines));
         }
         out.push_str("\x1b[J");
-        out.push_str(&format!("{}\r\n", cyan(&format!("Cari: {}", query))));
+        out.push_str(&format!(
+            "{}\r\n",
+            cyan(&ellipsize(&format!("Cari: {}", query), term_width()))
+        ));
         let start = sel.saturating_sub(3);
         for (row, &mi) in hits.iter().enumerate().skip(start).take(8) {
             let m = &models[mi];
-            let mark = if row == sel { ">" } else { " " };
-            let aktif = if m == current { "  aktif" } else { "" };
-            let line = format!(
-                "{} {}  tool ✓{}",
-                mark,
-                ellipsize(
-                    &display_model(profile, m),
-                    term_width().saturating_sub(16).max(10)
-                ),
-                aktif
+            let line = model_picker_line(
+                row == sel,
+                &display_model(profile, m),
+                m == current,
+                term_width(),
             );
             out.push_str(&format!(
                 "{}\r\n",
@@ -1416,9 +1762,12 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
         }
         out.push_str(&format!(
             "{}\r\n",
-            gray(&format!(
-                "{} model · ketik cari · ↑↓ pilih · Enter pakai · Esc batal",
-                models.len()
+            gray(&ellipsize(
+                &format!(
+                    "{} model · ketik cari · ↑↓ pilih · Enter pakai · Esc batal",
+                    models.len()
+                ),
+                term_width(),
             ))
         ));
         print!("{}", out);
@@ -1428,7 +1777,7 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
         match ev {
             Key::Enter => {
                 if let Some(&mi) = hits.get(sel) {
-                    println!();
+                    print!("\r\n");
                     return Some(models[mi].clone());
                 }
             }
@@ -1438,18 +1787,15 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
                 query.pop();
                 sel = 0;
             }
-            Key::CtrlC => {
-                println!();
+            Key::CtrlC | Key::Escape => {
+                print!("\r\n");
                 return None;
             }
             Key::Char(c) => {
                 query.push(c);
                 sel = 0;
             }
-            Key::Unknown => {
-                println!();
-                return None;
-            }
+            Key::Unknown => {}
             _ => {}
         }
     }
@@ -1580,5 +1926,105 @@ mod tests {
         assert!(b.contains("Sekali"));
         assert!(b.contains("Selamanya"));
         assert!(b.contains("Tolak"));
+    }
+    #[test]
+    fn lebar_di_bawah_30_dihormati() {
+        // Reproduksi: ws_col 24 dulu diganti 72 -> semua baris meluber.
+        assert_eq!(term_width_from(Some(24), None), 24);
+        assert_eq!(term_width_from(Some(20), Some(80)), 20);
+        assert_eq!(term_width_from(None, Some(24)), 24);
+        assert_eq!(term_width_from(Some(0), Some(0)), 72);
+        assert_eq!(term_width_from(Some(200), None), 100);
+        for line in wrap("kata yang sangatpanjangsekali untuk layar sempit", 24, "  ").lines() {
+            assert!(visible_len(line) <= 24, "meluber: {:?}", line);
+        }
+        let b = boxed_width(
+            "⚠ Perlu persetujuan",
+            &["isi kotak yang panjang sekali".into()],
+            amber,
+            20,
+        );
+        for line in b.lines() {
+            assert_eq!(visible_len(line), 20, "kotak meleset di lebar 20: {:?}", b);
+        }
+        let mut md = MarkdownStream::with_width(20);
+        let mut out = md.push("# Judul yang panjang sekali\n- item daftar yang panjang sekali\n| tabel | panjang sekali |\n```\nbaris kode yang panjang sekali\n```\n");
+        out.push_str(&md.finish());
+        for line in out.lines() {
+            assert!(visible_len(line) <= 20, "markdown meluber: {:?}", out);
+        }
+    }
+    #[test]
+    fn paste_redraw_sekali_dan_ctrl_c_kedua_keluar() {
+        assert!(
+            !should_redraw(true, false, false),
+            "redraw per karakter paste"
+        );
+        assert!(
+            should_redraw(false, true, false),
+            "redraw sekali di akhir paste"
+        );
+        assert!(
+            !should_redraw(false, false, true),
+            "antrean paste tanpa bracket"
+        );
+        assert!(should_redraw(false, false, false));
+        assert_eq!(ctrl_c_editor_action(false, false), CtrlCAction::CancelLine);
+        assert_eq!(ctrl_c_editor_action(true, false), CtrlCAction::CancelLine);
+        assert_eq!(ctrl_c_editor_action(true, true), CtrlCAction::Exit);
+        assert_eq!(ctrl_c_editor_action(false, true), CtrlCAction::CancelLine);
+    }
+    #[test]
+    fn termios_registry_roundtrip() {
+        let mut t = blank_termios();
+        t.c_iflag = 0x1234;
+        t.c_lflag = 0x8a3b;
+        t.c_cc[6] = 1;
+        t.c_cc[31] = 0xff;
+        t.c_ospeed = 38400;
+        let back = termios_from_fields(termios_fields(&t));
+        assert_eq!(back.c_iflag, t.c_iflag);
+        assert_eq!(back.c_lflag, t.c_lflag);
+        assert_eq!(back.c_cc, t.c_cc);
+        assert_eq!(back.c_ospeed, t.c_ospeed);
+    }
+    #[test]
+    fn picker_tanpa_klaim_tool_dan_fetch_timeout_pendek() {
+        let line = model_picker_line(true, "model-x", true, 24);
+        assert!(!line.contains("tool"), "klaim tool palsu: {}", line);
+        assert!(visible_len(&line) <= 24);
+        let p = crate::config::ProviderCfg {
+            timeout_seconds: 180,
+            max_retries: 2,
+            ..Default::default()
+        };
+        let c = model_fetch_cfg(&p);
+        assert!(
+            c.timeout_seconds <= 8,
+            "fetch model menggantung: {}",
+            c.timeout_seconds
+        );
+        assert_eq!(c.max_retries, 0);
+        assert_eq!(p.timeout_seconds, 180, "config asli ikut berubah");
+    }
+    #[test]
+    fn approval_ringkas_tanpa_boilerplate() {
+        let action = format!(
+            "Jalankan perintah\nTool: bash\nperintah persis:\n{}\n(Rahasia di dalam aksi disamarkan; hash persetujuan mencakup aksi utuh.)",
+            "echo halo; ".repeat(200)
+        );
+        let out = compact_approval(&action, 500);
+        assert!(
+            out.chars().count() <= 560,
+            "tidak ringkas: {}",
+            out.chars().count()
+        );
+        assert!(!out.contains("Rahasia di dalam aksi"));
+        assert!(
+            out.contains("tidak ditampilkan"),
+            "pemotongan diam-diam: {}",
+            out
+        );
+        assert!(out.contains("Jalankan perintah"));
     }
 }

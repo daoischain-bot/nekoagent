@@ -754,20 +754,18 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
             return false;
         }
     }
-    let keyboard = json!({"inline_keyboard": [
-        [{"text": "✅ Izinkan sekali", "callback_data": format!("apv:{}:1", nonce)}],
-        [{"text": "♾️ Izinkan selamanya untuk perintah persis ini", "callback_data": format!("apv:{}:2", nonce)}],
-        [{"text": "❌ Tolak", "callback_data": format!("apv:{}:0", nonce)}],
-    ]});
-    // Aksi UTUH + risiko ditampilkan (send_text memecah pesan panjang,
-    // keyboard di potongan terakhir); tidak dipotong diam-diam.
+    let keyboard = json!({"inline_keyboard": [[
+        {"text": "✅ Sekali", "callback_data": format!("apv:{}:1", nonce)},
+        {"text": "♾️ Selamanya*", "callback_data": format!("apv:{}:2", nonce)},
+        {"text": "❌ Tolak", "callback_data": format!("apv:{}:0", nonce)},
+    ]]});
+    // Ringkas: boilerplate dibuang, pemotongan dinyatakan eksplisit.
     let text = format!(
-        "🔐 Perlu persetujuan\nRisiko: {}\nTool: {}\n{}\n\nHash aksi persis: {}\nBerlaku {} menit. Pilihan selamanya hanya berlaku untuk aksi persis ini, bukan untuk tool-nya.",
+        "🔐 Perlu persetujuan · risiko {}\n{}\n*selamanya hanya aksi persis ini · berlaku {} menit · hash {}",
         if risk.is_empty() { "tidak diketahui" } else { risk },
-        tool,
-        log::redact(summary),
-        &action_hash[..action_hash.len().min(16)],
-        ttl_ms / 60000
+        crate::ui::compact_approval(summary, 700),
+        ttl_ms / 60000,
+        &action_hash[..action_hash.len().min(8)]
     );
     match send_text(token, chat_id, &text, Some(&keyboard)) {
         Ok(message_id) => {
@@ -823,6 +821,7 @@ fn request_approval_token(token: &str, db: &Db, req: ApprovalRequest<'_>) -> boo
         match status.as_str() {
             "approved" | "approved_always" => {
                 if status == "approved_always" && stored_hash == action_hash {
+                    crate::store::record_always_label(db, action_hash, summary);
                     crate::agent::record_always_approval(db, action_hash);
                 }
                 if stored_hash != action_hash {
@@ -1169,6 +1168,21 @@ struct Gateway {
     running: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>, // chat_id -> stop flag
 }
 
+impl Clone for Gateway {
+    fn clone(&self) -> Self {
+        Gateway {
+            cfg: self.cfg.clone(),
+            token: self.token.clone(),
+            bot_id: self.bot_id,
+            bot_username: self.bot_username.clone(),
+            db: self.db.clone(),
+            paths: Paths {
+                home: self.paths.home.clone(),
+            },
+            running: self.running.clone(),
+        }
+    }
+}
 impl Gateway {
     fn session_for(&self, chat_id: i64) -> String {
         let key = format!("tg_session_{}", chat_id);
@@ -1330,8 +1344,17 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
         running: Arc::new(Mutex::new(HashMap::new())),
     };
 
-    // Crash recovery: process anything persisted but not yet handled.
-    process_pending_inbox(&gw);
+    // Poll TIDAK memblokir pemrosesan dan sebaliknya: dispatcher thread
+    // terpisah meng-claim inbox + antrean tugas. Media/transkripsi/
+    // /model list yang lambat tidak menahan getUpdates, callback
+    // approval, atau /stop.
+    reset_processing_inbox(db);
+    let dispatcher_stop = Arc::new(AtomicBool::new(false));
+    {
+        let gw_dispatch = gw.clone();
+        let stop_dispatch = dispatcher_stop.clone();
+        std::thread::spawn(move || dispatcher_loop(gw_dispatch, stop_dispatch));
+    }
 
     mark_gateway(db, "running");
     let poll_timeout = cfg.telegram.poll_timeout_seconds.clamp(5, 50);
@@ -1339,7 +1362,6 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
     let mut consecutive_poll_failures = 0u32;
     let mut poll_outage_notified = false;
     while !stop.load(Ordering::SeqCst) {
-        dispatch_queued(&gw);
         let offset: i64 = crate::store::meta_get(db, "telegram_offset")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -1435,8 +1457,9 @@ pub fn run_gateway(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, stop
             sleep_interruptible(stop, Duration::from_secs(2));
             continue;
         }
-        process_pending_inbox(&gw);
+        // Pemrosesan diserahkan dispatcher; poll lanjut seketika.
     }
+    dispatcher_stop.store(true, Ordering::SeqCst);
     if wake_lock_held {
         crate::android::wake_lock(false);
     }
@@ -1499,52 +1522,177 @@ fn persist_updates(db: &Db, updates: &[Value]) -> Result<(), String> {
     })
 }
 
-fn process_pending_inbox(gw: &Gateway) {
-    let rows: Vec<(i64, String)> = {
-        let conn = gw.db.lock().unwrap();
-        let mut stmt = match conn.prepare(
-            "SELECT update_id,payload FROM telegram_inbox WHERE status='pending' ORDER BY update_id LIMIT 100") {
-            Ok(s) => s,
-            Err(e) => {
-                log_err("TELEGRAM_INBOX", "gagal membaca inbox").cause(e.to_string()).emit();
-                return;
-            }
-        };
-        let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)));
-        match mapped {
-            Ok(it) => it.filter_map(|r| r.ok()).collect(),
-            Err(e) => {
-                log_err("TELEGRAM_INBOX", "gagal membaca baris inbox")
-                    .cause(e.to_string())
-                    .emit();
-                return;
-            }
+/// Update yang tidak boleh antre di belakang pemrosesan lambat:
+/// callback approval/settings dan /stop.
+fn is_urgent_update(update: &Value) -> bool {
+    if update.get("callback_query").is_some() {
+        return true;
+    }
+    let text = update
+        .pointer("/message/text")
+        .or_else(|| update.pointer("/edited_message/text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim();
+    let cmd = text.split_whitespace().next().unwrap_or("");
+    let cmd = cmd.split('@').next().unwrap_or(cmd);
+    cmd.eq_ignore_ascii_case("/stop") || cmd.eq_ignore_ascii_case("/permissions")
+}
+
+/// Claim baris inbox pending secara transaksional: hanya pemenang claim
+/// yang memproses, dispatcher/poll lain tidak menduplikasi.
+fn claim_inbox(db: &Db, limit: i64) -> Vec<(i64, String)> {
+    let mut conn = db.lock().unwrap();
+    let tx = match conn.transaction() {
+        Ok(tx) => tx,
+        Err(e) => {
+            log_err("TELEGRAM_INBOX", "gagal membuka transaksi claim inbox")
+                .cause(e.to_string())
+                .emit();
+            return vec![];
         }
     };
-    for (update_id, payload) in rows {
-        let status = match serde_json::from_str::<Value>(&payload) {
-            Ok(update) => {
-                handle_update(gw, &update);
-                "processed"
-            }
-            Err(e) => {
-                log_err(
-                    "TELEGRAM_INBOX",
-                    format!("payload update {} rusak", update_id),
-                )
-                .cause(e.to_string())
-                .emit();
-                "failed"
-            }
-        };
-        let conn = gw.db.lock().unwrap();
-        if let Err(e) = conn.execute(
-            "UPDATE telegram_inbox SET status=?1, processed_ms=?2 WHERE update_id=?3",
-            rusqlite::params![status, util::now_ms(), update_id],
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = match tx.prepare(
+            "SELECT update_id,payload FROM telegram_inbox WHERE status='pending' \
+             ORDER BY CASE WHEN payload LIKE '%\"callback_query\"%' \
+                           OR payload LIKE '%\"/stop%' \
+                           OR payload LIKE '%\"/permissions%' THEN 0 ELSE 1 END, \
+                      update_id LIMIT ?1",
         ) {
-            log_err("TELEGRAM_INBOX", "gagal menandai inbox selesai")
-                .cause(e.to_string())
-                .emit();
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let mapped = stmt.query_map(rusqlite::params![limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        });
+        match mapped {
+            Ok(it) => it.filter_map(|r| r.ok()).collect(),
+            Err(_) => return vec![],
+        }
+    };
+    let mut claimed = Vec::new();
+    for (update_id, payload) in rows {
+        if let Ok(1) = tx.execute(
+            "UPDATE telegram_inbox SET status='processing' WHERE update_id=?1 AND status='pending'",
+            rusqlite::params![update_id],
+        ) {
+            claimed.push((update_id, payload));
+        }
+    }
+    if tx.commit().is_err() {
+        return vec![];
+    }
+    claimed
+}
+fn finish_inbox(db: &Db, update_id: i64, status: &str) {
+    let conn = db.lock().unwrap();
+    if let Err(e) = conn.execute(
+        "UPDATE telegram_inbox SET status=?1, processed_ms=?2 WHERE update_id=?3 AND status='processing'",
+        rusqlite::params![status, util::now_ms(), update_id],
+    ) {
+        log_err("TELEGRAM_INBOX", "gagal menandai inbox selesai")
+            .cause(e.to_string())
+            .emit();
+    }
+}
+fn revert_inbox(db: &Db, update_id: i64) {
+    let conn = db.lock().unwrap();
+    let _ = conn.execute(
+        "UPDATE telegram_inbox SET status='pending' WHERE update_id=?1 AND status='processing'",
+        rusqlite::params![update_id],
+    );
+}
+fn reset_processing_inbox(db: &Db) {
+    let conn = db.lock().unwrap();
+    match conn.execute(
+        "UPDATE telegram_inbox SET status='pending' WHERE status='processing'",
+        [],
+    ) {
+        Ok(n) if n > 0 => LogRecord::new(
+            "warn",
+            "telegram",
+            "TELEGRAM_INBOX",
+            format!("{} update inbox processing dipulihkan ke pending", n),
+        )
+        .emit(),
+        _ => {}
+    }
+}
+
+const MAX_INBOX_WORKERS: usize = 4;
+fn dispatcher_loop(gw: Gateway, stop: Arc<AtomicBool>) {
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    while !stop.load(Ordering::SeqCst) {
+        dispatch_queued(&gw);
+        let rows = claim_inbox(&gw.db, 20);
+        if rows.is_empty() {
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        let mut deferred = false;
+        for (update_id, payload) in rows {
+            let parsed = serde_json::from_str::<Value>(&payload);
+            let urgent = parsed.as_ref().map(is_urgent_update).unwrap_or(false);
+            if !urgent {
+                // Worker normal terbatas; kelebihan kembali pending,
+                // poll dan jalur urgent tidak ikut tertahan.
+                let mut cur = in_flight.load(Ordering::SeqCst);
+                let acquired = loop {
+                    if cur >= MAX_INBOX_WORKERS {
+                        break false;
+                    }
+                    match in_flight.compare_exchange(
+                        cur,
+                        cur + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => cur = actual,
+                    }
+                };
+                if !acquired {
+                    revert_inbox(&gw.db, update_id);
+                    deferred = true;
+                    continue;
+                }
+            }
+            let gw_worker = gw.clone();
+            let in_flight_worker = in_flight.clone();
+            std::thread::spawn(move || {
+                let status = match parsed {
+                    Ok(update) => {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_update(&gw_worker, &update)
+                        }));
+                        if result.is_err() {
+                            log_err("TELEGRAM_INBOX", "pemrosesan update panic; ditandai gagal")
+                                .emit();
+                            "failed"
+                        } else {
+                            "processed"
+                        }
+                    }
+                    Err(e) => {
+                        log_err(
+                            "TELEGRAM_INBOX",
+                            format!("payload update {} rusak", update_id),
+                        )
+                        .cause(e.to_string())
+                        .emit();
+                        "failed"
+                    }
+                };
+                finish_inbox(&gw_worker.db, update_id, status);
+                if !urgent {
+                    in_flight_worker.fetch_sub(1, Ordering::SeqCst);
+                }
+                dispatch_queued(&gw_worker);
+            });
+        }
+        if deferred {
+            std::thread::sleep(Duration::from_millis(300));
         }
     }
 }
@@ -1859,9 +2007,105 @@ fn handle_document(gw: &Gateway, chat_id: i64, user_id: i64, doc: &Value, captio
 // task dispatch: one running task per chat, extras queued in SQLite
 // ---------------------------------------------------------------------------
 
+/// Pilihan /model per chat: "<provider>" atau "<provider>\n<model>".
+/// Diterapkan ke salinan config tugas: provider terpilih jadi brain
+/// pertama dengan model terpilih. Tanpa ini /model hanya menyimpan
+/// meta yang tidak pernah dipakai.
+fn apply_model_choice(cfg: &mut Config, choice: &str) -> bool {
+    let mut parts = choice.splitn(2, '\n');
+    let provider = parts.next().unwrap_or("").trim();
+    let model = parts.next().map(|m| m.trim()).filter(|m| !m.is_empty());
+    let Some(idx) = cfg.providers.iter().position(|p| p.name == provider) else {
+        return false;
+    };
+    let mut selected = cfg.providers.remove(idx);
+    if let Some(m) = model {
+        selected.model = m.to_string();
+    }
+    if !selected.roles.iter().any(|r| r == "brain") {
+        selected.roles.insert(0, "brain".into());
+    }
+    cfg.providers.insert(0, selected);
+    true
+}
+fn cfg_for_chat(gw: &Gateway, chat_id: i64) -> Config {
+    // Config segar dari disk (perubahan /settings & /model CLI berlaku
+    // tanpa restart gateway), lalu pilihan model chat ini.
+    let mut cfg = crate::config::load_config(&gw.paths);
+    if cfg.providers.is_empty() {
+        cfg = gw.cfg.clone();
+    }
+    if let Some(choice) = crate::store::meta_get(&gw.db, &format!("tg_model_{}", chat_id)) {
+        apply_model_choice(&mut cfg, &choice);
+    }
+    cfg
+}
+
+/// /stop nyata: flag chat + INTERRUPT agent (dicek di batas langkah),
+/// approval pending chat ini ditolak seketika (tugas yang menunggu
+/// keputusan langsung lepas), antrean tugas chat dibatalkan.
+fn apply_stop(db: &Db, chat_id: i64, flag: Option<&Arc<AtomicBool>>) -> (usize, usize) {
+    if let Some(f) = flag {
+        f.store(true, Ordering::SeqCst);
+        crate::agent::INTERRUPT.store(true, Ordering::SeqCst);
+    }
+    crate::store::meta_set(
+        db,
+        &format!("tg_stop_{}", chat_id),
+        &util::now_ms().to_string(),
+    );
+    let approvals_denied = {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE approvals SET status='denied' WHERE chat_id=?1 AND status='pending'",
+            rusqlite::params![chat_id],
+        )
+        .unwrap_or(0)
+    };
+    let queued: Vec<(String, String)> = {
+        let conn = db.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id,payload FROM queue WHERE kind='telegram_task' AND status IN ('pending','processing')",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (approvals_denied, 0),
+        };
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        mapped
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    let mut cancelled = 0;
+    for (id, payload) in queued {
+        let same_chat = serde_json::from_str::<Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("chat_id").and_then(|c| c.as_i64()))
+            == Some(chat_id);
+        if same_chat {
+            let conn = db.lock().unwrap();
+            if conn
+                .execute(
+                    "UPDATE queue SET status='cancelled' WHERE id=?1 AND status IN ('pending','processing')",
+                    rusqlite::params![id],
+                )
+                .unwrap_or(0)
+                == 1
+            {
+                cancelled += 1;
+            }
+        }
+    }
+    (approvals_denied, cancelled)
+}
+
 fn enqueue_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: &str) {
     crate::store::meta_set(&gw.db, &format!("tg_last_goal_{}", chat_id), goal);
-    if gw.is_running(chat_id) {
+    if spawn_task(gw, chat_id, user_id, goal.to_string()) {
+        return;
+    }
+    {
+        // Slot chat sedang dipakai: antrekan (claim spawn atomik, jadi
+        // dua pesan bersamaan tidak dua-duanya jalan).
         let conn = gw.db.lock().unwrap();
         let payload = json!({"chat_id": chat_id, "user_id": user_id, "goal": goal}).to_string();
         match conn.execute(
@@ -1873,12 +2117,19 @@ fn enqueue_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: &str) {
                 gw.reply(chat_id, "⚠️ Gagal mengantrekan tugas; coba lagi setelah tugas berjalan selesai.");
             }
         }
-        return;
     }
-    spawn_task(gw, chat_id, user_id, goal.to_string());
 }
 
 fn dispatch_queued(gw: &Gateway) {
+    // Pulihkan claim antrean basi (crash di antara claim dan spawn).
+    {
+        let conn = gw.db.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE queue SET status='pending', claimed_ms=NULL WHERE kind='telegram_task' \
+             AND status='processing' AND (claimed_ms IS NULL OR claimed_ms<?1)",
+            rusqlite::params![util::now_ms() - 60_000],
+        );
+    }
     let rows: Vec<(String, String)> = {
         let conn = gw.db.lock().unwrap();
         let mut stmt = match conn.prepare(
@@ -1892,9 +2143,33 @@ fn dispatch_queued(gw: &Gateway) {
         }
     };
     for (id, payload) in rows {
+        // Claim baris antrean: dispatcher bersamaan tidak menduplikasi.
+        {
+            let conn = gw.db.lock().unwrap();
+            if conn
+                .execute(
+                    "UPDATE queue SET status='processing', claimed_ms=?1 WHERE id=?2 AND status='pending'",
+                    rusqlite::params![util::now_ms(), id],
+                )
+                .unwrap_or(0)
+                != 1
+            {
+                continue;
+            }
+        }
+        let revert = |gw: &Gateway, id: &str, status: &str| {
+            let conn = gw.db.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE queue SET status=?1, claimed_ms=NULL WHERE id=?2 AND status='processing'",
+                rusqlite::params![status, id],
+            );
+        };
         let v: Value = match serde_json::from_str(&payload) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                revert(gw, &id, "failed");
+                continue;
+            }
         };
         let chat_id = v.get("chat_id").and_then(|c| c.as_i64()).unwrap_or(0);
         let user_id = v.get("user_id").and_then(|c| c.as_i64()).unwrap_or(0);
@@ -1903,30 +2178,31 @@ fn dispatch_queued(gw: &Gateway) {
             .and_then(|c| c.as_str())
             .unwrap_or("")
             .to_string();
-        if chat_id == 0 || goal.is_empty() || gw.is_running(chat_id) {
+        if chat_id == 0 || goal.is_empty() {
+            revert(gw, &id, "failed");
             continue;
         }
-        {
-            let conn = gw.db.lock().unwrap();
-            let _ = conn.execute(
-                "UPDATE queue SET status='done' WHERE id=?1",
-                rusqlite::params![id],
-            );
+        if spawn_task(gw, chat_id, user_id, goal) {
+            revert(gw, &id, "done");
+        } else {
+            revert(gw, &id, "pending");
         }
-        spawn_task(gw, chat_id, user_id, goal);
     }
 }
 
-fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
-    let session_id = gw.session_for(chat_id);
+fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) -> bool {
     let stop_flag = Arc::new(AtomicBool::new(false));
-    gw.running
-        .lock()
-        .unwrap()
-        .insert(chat_id, stop_flag.clone());
-
-    let status_id = send_text(&gw.token, chat_id, "⏳ Memproses…", None).unwrap_or(0);
-    let cfg = gw.cfg.clone();
+    {
+        // Claim slot chat atomik: satu tugas berjalan per chat.
+        let mut running = gw.running.lock().unwrap();
+        if running.contains_key(&chat_id) {
+            return false;
+        }
+        running.insert(chat_id, stop_flag.clone());
+    }
+    let session_id = gw.session_for(chat_id);
+    let cfg = cfg_for_chat(gw, chat_id);
+    let gw_done = gw.clone();
     let db = gw.db.clone();
     let paths = Paths {
         home: gw.paths.home.clone(),
@@ -1937,6 +2213,8 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
 
     std::thread::spawn(move || {
         log::new_trace();
+        // Pesan status dikirim di thread tugas, bukan memblokir dispatcher.
+        let status_id = send_text(&token, chat_id, "⏳ Memproses…", None).unwrap_or(0);
         let secrets = Secrets::load(&paths);
         // Streaming state shared by the delta/tool callbacks.
         let stream = Arc::new(Mutex::new(StreamState {
@@ -1956,8 +2234,13 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
                 home: paths.home.clone(),
             };
             let stop_approve = stop_flag.clone();
+            let stop_delta = stop_flag.clone();
+            let stop_tool = stop_flag.clone();
             crate::agent::AgentCallbacks {
                 on_delta: Box::new(move |delta: &str| {
+                    if stop_delta.load(Ordering::SeqCst) {
+                        crate::agent::INTERRUPT.store(true, Ordering::SeqCst);
+                    }
                     let mut st = stream_delta.lock().unwrap();
                     st.text.push_str(delta);
                     maybe_edit(
@@ -1970,6 +2253,9 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
                     );
                 }),
                 on_tool: Box::new(move |label: &str, status: &str| {
+                    if stop_tool.load(Ordering::SeqCst) {
+                        crate::agent::INTERRUPT.store(true, Ordering::SeqCst);
+                    }
                     // Label dari agent sudah tanpa argumen mentah; tetap
                     // diredaksi + satu baris sebagai pertahanan grup.
                     let icon = match status {
@@ -2012,6 +2298,9 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
             }
         };
         let mut callbacks = callbacks;
+        if !stop_flag.load(Ordering::SeqCst) {
+            crate::agent::INTERRUPT.store(false, Ordering::SeqCst);
+        }
         let outcome = crate::agent::run_task(crate::agent::RunTask {
             cfg: &cfg,
             secrets: &secrets,
@@ -2029,6 +2318,11 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
             Err(outcome.text.clone())
         };
         running.lock().unwrap().remove(&chat_id);
+        if stop_flag.load(Ordering::SeqCst) {
+            // Interupsi basi tidak meracuni tugas berikutnya.
+            crate::agent::INTERRUPT.store(false, Ordering::SeqCst);
+        }
+        dispatch_queued(&gw_done);
         match result {
             Ok(answer) => {
                 let answer = if answer.trim().is_empty() {
@@ -2089,6 +2383,7 @@ fn spawn_task(gw: &Gateway, chat_id: i64, user_id: i64, goal: String) {
             }
         }
     });
+    true
 }
 
 struct StreamState {
@@ -2158,6 +2453,7 @@ const HELP: &str = "Perintah:\n\
 /skills — daftar skill\n\
 /memory [kata] — cari memori\n\
 /cron — daftar cron job\n\
+/permissions [revoke N|all] — daftar & cabut izin selamanya\n\
 /help — bantuan ini\n\
 Kirim teks, foto, file, atau voice note untuk memberi tugas.";
 
@@ -2188,17 +2484,18 @@ fn handle_command(gw: &Gateway, chat_id: i64, user_id: i64, text: &str) {
         "/status" => cmd_status(gw, chat_id),
         "/stop" => {
             let flag = gw.running.lock().unwrap().get(&chat_id).cloned();
-            match flag {
-                Some(f) => {
-                    f.store(true, Ordering::SeqCst);
-                    crate::store::meta_set(
-                        &gw.db,
-                        &format!("tg_stop_{}", chat_id),
-                        &util::now_ms().to_string(),
-                    );
-                    gw.reply(chat_id, "🛑 Diminta berhenti: persetujuan berikutnya otomatis ditolak dan tugas dihentikan pada batas aman berikutnya.");
-                }
-                None => gw.reply(chat_id, "Tidak ada tugas berjalan di chat ini."),
+            let running = flag.is_some();
+            let (denied, cancelled) = apply_stop(&gw.db, chat_id, flag.as_ref());
+            if running || denied > 0 || cancelled > 0 {
+                gw.reply(
+                    chat_id,
+                    &format!(
+                        "🛑 Berhenti diminta: tugas diinterupsi di batas langkah berikutnya, {} persetujuan pending ditolak, {} antrean dibatalkan. Panggilan provider/tool yang sedang jalan tidak bisa diputus paksa.",
+                        denied, cancelled
+                    ),
+                );
+            } else {
+                gw.reply(chat_id, "Tidak ada tugas berjalan di chat ini.");
             }
         }
         "/retry" => match crate::store::meta_get(&gw.db, &format!("tg_last_goal_{}", chat_id)) {
@@ -2245,6 +2542,7 @@ fn handle_command(gw: &Gateway, chat_id: i64, user_id: i64, text: &str) {
         "/skills" => cmd_skills(gw, chat_id),
         "/memory" => cmd_memory(gw, chat_id, arg),
         "/cron" => cmd_cron(gw, chat_id),
+        "/permissions" => cmd_permissions(gw, chat_id, arg),
         other => gw.reply(
             chat_id,
             &format!("Perintah {} tidak dikenal.\n\n{}", other, HELP),
@@ -2252,67 +2550,139 @@ fn handle_command(gw: &Gateway, chat_id: i64, user_id: i64, text: &str) {
     }
 }
 
+fn cmd_permissions(gw: &Gateway, chat_id: i64, arg: &str) {
+    let list = crate::store::list_always_approvals(&gw.db);
+    let selector = arg
+        .strip_prefix("revoke ")
+        .or_else(|| arg.strip_prefix("cabut "))
+        .or_else(|| arg.strip_prefix("hapus "))
+        .map(|v| v.trim());
+    if let Some(sel) = selector {
+        match crate::store::resolve_always_selector(&list, sel) {
+            Ok(hashes) => {
+                let revoked = hashes
+                    .iter()
+                    .filter(|h| crate::store::revoke_always_approval(&gw.db, h))
+                    .count();
+                gw.reply(chat_id, &format!("✅ {} izin selamanya dicabut.", revoked));
+            }
+            Err(e) => gw.reply(chat_id, &format!("Tidak bisa mencabut: {}", e)),
+        }
+        return;
+    }
+    if !arg.is_empty() && arg != "list" && arg != "daftar" {
+        gw.reply(
+            chat_id,
+            "Pakai: /permissions · /permissions revoke <nomor|prefix-hash|all>",
+        );
+        return;
+    }
+    if list.is_empty() {
+        gw.reply(chat_id, "Tidak ada izin selamanya.");
+        return;
+    }
+    let mut out = String::from("Izin selamanya (aksi persis):\n");
+    for (i, v) in list.iter().enumerate() {
+        let label = v["label"].as_str().unwrap_or("");
+        let hash = v["hash"].as_str().unwrap_or("");
+        out.push_str(&format!(
+            "{}. {} (hash {})\n",
+            i + 1,
+            if label.is_empty() {
+                "(tanpa label)"
+            } else {
+                label
+            },
+            &hash[..hash.len().min(12)]
+        ));
+    }
+    out.push_str("Cabut: /permissions revoke <nomor|all>");
+    gw.reply(chat_id, &out);
+}
+
 fn cmd_model(gw: &Gateway, chat_id: i64, arg: &str) {
+    let cfg = cfg_for_chat(gw, chat_id);
     if arg == "list" {
-        // Daftar model nyata dari provider brain (provider::list_models).
+        // Daftar model nyata dari provider brain efektif chat ini,
+        // timeout pendek agar worker tidak menggantung.
         let secrets = Secrets::load(&gw.paths);
-        match crate::provider::ProviderClient::for_role(&gw.cfg, &secrets, "brain") {
+        match crate::provider::ProviderClient::for_role(&cfg, &secrets, "brain") {
             None => gw.reply(
                 chat_id,
                 "Belum ada provider brain. Jalankan `neko setup` bagian provider.",
             ),
-            Some(client) => match client.list_models() {
-                Ok(models) if !models.is_empty() => {
-                    let shown: Vec<String> =
-                        models.iter().take(50).map(|m| format!("• {}", m)).collect();
-                    gw.reply(
+            Some(mut client) => {
+                client.cfg = crate::ui::model_fetch_cfg(&client.cfg);
+                match client.list_models() {
+                    Ok(models) if !models.is_empty() => {
+                        let shown: Vec<String> =
+                            models.iter().take(50).map(|m| format!("• {}", m)).collect();
+                        gw.reply(
+                            chat_id,
+                            &format!(
+                                "Model tersedia di {} ({} total{}):\n{}\nPilih dengan /model <id model>.",
+                                client.cfg.name,
+                                models.len(),
+                                if models.len() > 50 {
+                                    ", 50 pertama"
+                                } else {
+                                    ""
+                                },
+                                shown.join("\n")
+                            ),
+                        );
+                    }
+                    Ok(_) => gw.reply(
                         chat_id,
-                        &format!(
-                            "Model tersedia di {} ({} total{}):\n{}",
-                            client.cfg.name,
-                            models.len(),
-                            if models.len() > 50 {
-                                ", 50 pertama"
-                            } else {
-                                ""
-                            },
-                            shown.join("\n")
-                        ),
-                    );
+                        "Provider tidak mengembalikan daftar model. Pakai /model <id model> manual.",
+                    ),
+                    Err(e) => {
+                        log_err("TELEGRAM_SEND", "list_models provider gagal")
+                            .cause(e.to_string())
+                            .emit();
+                        gw.reply(
+                            chat_id,
+                            &format!(
+                                "⚠️ Gagal mengambil daftar model: {}\nPakai /model <id model> manual.",
+                                clean_user_error(&e.message)
+                            ),
+                        );
+                    }
                 }
-                Ok(_) => gw.reply(chat_id, "Provider tidak mengembalikan daftar model."),
-                Err(e) => {
-                    log_err("TELEGRAM_SEND", "list_models provider gagal")
-                        .cause(e.to_string())
-                        .emit();
-                    gw.reply(
-                        chat_id,
-                        &format!(
-                            "⚠️ Gagal mengambil daftar model: {}",
-                            clean_user_error(&e.message)
-                        ),
-                    );
-                }
-            },
+            }
         }
         return;
     }
-    if gw.cfg.providers.is_empty() {
+    if cfg.providers.is_empty() {
         gw.reply(chat_id, "Belum ada provider. Jalankan `neko setup` bagian provider (custom provider: base URL, API key, model).");
         return;
     }
     if !arg.is_empty() {
-        let found = gw
-            .cfg
-            .providers
-            .iter()
-            .find(|p| p.name == arg || p.model == arg);
-        match found {
-            Some(p) => {
-                crate::store::meta_set(&gw.db, &format!("tg_model_{}", chat_id), &p.name);
+        // Nama provider, model terkonfigurasi, atau id model manual untuk
+        // provider brain efektif. Pilihan disimpan dan benar-benar
+        // dipakai tugas berikutnya (cfg_for_chat).
+        let by_name = cfg.providers.iter().find(|p| p.name == arg);
+        let by_model = cfg.providers.iter().find(|p| p.model == arg);
+        let brain = cfg.provider_for_role("brain");
+        let choice = if let Some(p) = by_name {
+            Some((p.name.clone(), p.model.clone()))
+        } else if let Some(p) = by_model {
+            Some((p.name.clone(), arg.to_string()))
+        } else if !arg.chars().any(|c| c.is_whitespace()) {
+            brain.map(|p| (p.name.clone(), arg.to_string()))
+        } else {
+            None
+        };
+        match choice {
+            Some((provider, model)) => {
+                crate::store::meta_set(
+                    &gw.db,
+                    &format!("tg_model_{}", chat_id),
+                    &format!("{}\n{}", provider, model),
+                );
                 gw.reply(
                     chat_id,
-                    &format!("✅ Model chat ini: {} ({})", p.model, p.name),
+                    &format!("✅ Model chat ini: {} ({})", model, provider),
                 );
             }
             None => gw.reply(
@@ -2325,10 +2695,10 @@ fn cmd_model(gw: &Gateway, chat_id: i64, arg: &str) {
         }
         return;
     }
-    let current = crate::store::meta_get(&gw.db, &format!("tg_model_{}", chat_id));
+    let effective = cfg.provider_for_role("brain");
     let mut out = String::from("Provider terkonfigurasi:\n");
-    for p in &gw.cfg.providers {
-        let mark = if current.as_deref() == Some(p.name.as_str()) {
+    for p in &cfg.providers {
+        let mark = if effective.map(|e| e.name.as_str()) == Some(p.name.as_str()) {
             "👉 "
         } else {
             "• "
@@ -2342,7 +2712,7 @@ fn cmd_model(gw: &Gateway, chat_id: i64, arg: &str) {
             p.roles.join(",")
         ));
     }
-    out.push_str("Pilih dengan /model <nama provider>.");
+    out.push_str("Pilih dengan /model <nama provider|id model> · daftar: /model list");
     gw.reply(chat_id, &out);
 }
 
@@ -2740,7 +3110,7 @@ fn handle_approval_callback(
                     r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?))).ok()
     };
-    let (status, expires_ms, rec_user, rec_chat, tool, summary, action_hash) = match record {
+    let (status, expires_ms, rec_user, rec_chat, _tool, summary, action_hash) = match record {
         Some(r) => r,
         None => {
             log_err(
@@ -2782,9 +3152,8 @@ fn handle_approval_callback(
                 chat_id,
                 message_id,
                 &format!(
-                    "⏰ Persetujuan kedaluwarsa; aksi tidak dijalankan.\nTool: {}\n{}",
-                    tool,
-                    log::redact(&summary)
+                    "⏰ Persetujuan kedaluwarsa; aksi tidak dijalankan.\n{}",
+                    crate::ui::compact_approval(&summary, 400)
                 ),
                 None,
             );
@@ -2825,7 +3194,7 @@ fn handle_approval_callback(
             chat_id,
             message_id,
             &format!(
-                "{} {}\nTool: {}\n{}\nHash aksi persis: {}",
+                "{} {}\n{}",
                 if approved { "✅" } else { "❌" },
                 match choice {
                     ApprovalChoice::Once => "Diizinkan sekali",
@@ -2834,9 +3203,7 @@ fn handle_approval_callback(
                     }
                     ApprovalChoice::Deny => "Ditolak",
                 },
-                tool,
-                log::redact(&summary),
-                &action_hash[..action_hash.len().min(16)]
+                crate::ui::compact_approval(&summary, 400)
             ),
             None,
         );
@@ -2945,5 +3312,90 @@ mod tests {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_filename("a b;c.txt"), "a_b_c.txt");
         assert_eq!(sanitize_filename(""), "file");
+    }
+    #[test]
+    fn urgent_update_callback_dan_stop() {
+        assert!(is_urgent_update(&json!({"callback_query": {"id": "1"}})));
+        assert!(is_urgent_update(&json!({"message": {"text": "/stop"}})));
+        assert!(is_urgent_update(
+            &json!({"message": {"text": "/stop@NekoBot"}})
+        ));
+        assert!(!is_urgent_update(&json!({"message": {"text": "halo"}})));
+        assert!(!is_urgent_update(
+            &json!({"message": {"text": "/model list"}})
+        ));
+    }
+    #[test]
+    fn pilihan_model_diterapkan_ke_config_tugas() {
+        let mut cfg = Config {
+            providers: vec![
+                crate::config::ProviderCfg {
+                    name: "utama".into(),
+                    base_url: "https://a.example/v1".into(),
+                    model: "model-a".into(),
+                    roles: vec!["brain".into()],
+                    ..Default::default()
+                },
+                crate::config::ProviderCfg {
+                    name: "cadangan".into(),
+                    base_url: "https://b.example/v1".into(),
+                    model: "model-b".into(),
+                    roles: vec!["fallback".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(apply_model_choice(&mut cfg, "cadangan\nmodel-manual"));
+        let brain = cfg.provider_for_role("brain").unwrap();
+        assert_eq!(brain.name, "cadangan");
+        assert_eq!(brain.model, "model-manual", "/model tidak dipakai tugas");
+        assert!(!apply_model_choice(&mut cfg, "tidak-ada"));
+    }
+    #[test]
+    fn claim_inbox_dan_stop_nyata() {
+        let dir = std::env::temp_dir().join(format!("neko-tg-test-{}", util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::store::open(&dir.join("state.sqlite")).unwrap();
+        persist_updates(&db, &[json!({"update_id": 1, "message": {"text": "halo"}})]).unwrap();
+        assert_eq!(claim_inbox(&db, 10).len(), 1);
+        assert!(claim_inbox(&db, 10).is_empty(), "inbox ter-claim dua kali");
+        finish_inbox(&db, 1, "processed");
+        // /stop: approval pending ditolak + antrean chat dibatalkan.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO approvals(nonce,task_id,action_hash,tool,summary,user_id,chat_id,status,created_ms,expires_ms) \
+                 VALUES('n1','t','h','bash','x',1,42,'pending',0,9999999999999)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO queue(id,kind,payload,status,created_ms) VALUES('q1','telegram_task',?1,'pending',0)",
+                rusqlite::params![json!({"chat_id": 42, "goal": "x"}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO queue(id,kind,payload,status,created_ms) VALUES('q2','telegram_task',?1,'pending',0)",
+                rusqlite::params![json!({"chat_id": 7, "goal": "y"}).to_string()],
+            )
+            .unwrap();
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let (denied, cancelled) = apply_stop(&db, 42, Some(&flag));
+        assert_eq!((denied, cancelled), (1, 1));
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(
+            crate::agent::INTERRUPT.load(Ordering::SeqCst),
+            "/stop tidak menginterupsi agent"
+        );
+        crate::agent::INTERRUPT.store(false, Ordering::SeqCst);
+        let conn = db.lock().unwrap();
+        let q2: String = conn
+            .query_row("SELECT status FROM queue WHERE id='q2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q2, "pending", "antrean chat lain ikut dibatalkan");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

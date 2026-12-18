@@ -171,13 +171,44 @@ fn boot() -> App {
     }
 }
 
-extern "C" fn on_signal(sig: i32) {
-    // Ctrl-C during a task interrupts the task only (gateway keeps running);
-    // Ctrl-C while idle exits the CLI. Async-signal-safe operations only.
-    if agent::TASK_RUNNING.load(Ordering::SeqCst) {
-        agent::INTERRUPT.store(true, Ordering::SeqCst);
+static CTRL_C_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalAction {
+    InterruptTask,
+    ForceExit(i32),
+}
+/// Ctrl-C pertama saat tugas jalan = interupsi tugas; Ctrl-C kedua =
+/// paksa keluar (tugas yang menggantung di provider/tool tidak bisa
+/// menahan user selamanya). Idle Ctrl-C dan SIGTERM langsung keluar.
+fn signal_action(sig: i32, task_running: bool, ctrl_c_before: usize) -> SignalAction {
+    if sig == libc::SIGINT && task_running && ctrl_c_before == 0 {
+        SignalAction::InterruptTask
+    } else if sig == libc::SIGINT {
+        SignalAction::ForceExit(130)
     } else {
-        unsafe { libc::_exit(if sig == libc::SIGINT { 130 } else { 143 }) }
+        SignalAction::ForceExit(143)
+    }
+}
+fn reset_ctrl_c_count() {
+    CTRL_C_COUNT.store(0, Ordering::SeqCst);
+}
+extern "C" fn on_signal(sig: i32) {
+    // Async-signal-safe operations only.
+    let before = if sig == libc::SIGINT {
+        CTRL_C_COUNT.fetch_add(1, Ordering::SeqCst)
+    } else {
+        0
+    };
+    match signal_action(sig, agent::TASK_RUNNING.load(Ordering::SeqCst), before) {
+        SignalAction::InterruptTask => {
+            agent::INTERRUPT.store(true, Ordering::SeqCst);
+        }
+        SignalAction::ForceExit(code) => {
+            // Pulihkan echo/canonical/bracketed-paste sebelum keluar:
+            // terminal tidak boleh tertinggal raw/rusak.
+            ui::restore_terminal();
+            unsafe { libc::_exit(code) }
+        }
     }
 }
 
@@ -250,7 +281,7 @@ fn print_help() {
         VERSION
     );
     println!("Pemakaian:");
-    let rows: [(&str, &str); 24] = [
+    let rows: [(&str, &str); 25] = [
         (
             "neko / neko chat",
             "chat interaktif (pertama kali membuka setup)",
@@ -310,6 +341,10 @@ fn print_help() {
         ("neko eval [SUITE] [--json]", "eval learning (default: all)"),
         ("neko learn [--json]", "ledger learning terakhir"),
         ("neko version | help", "versi / bantuan ini"),
+        (
+            "di chat: /permissions [revoke N|all]",
+            "daftar & cabut izin selamanya",
+        ),
         (
             "di chat: /settings gateway hemat",
             "ubah pengaturan langsung (juga nama/dashboard/heartbeat/learning/notifikasi)",
@@ -841,9 +876,13 @@ fn cmd_status(app: &App) -> i32 {
     if !unknown.is_empty() {
         println!(
             "{}",
-            ui::red(&format!(
-                "⚠ {} aksi hasil tidak diketahui — periksa sebelum mengulang aksi itu",
-                unknown.len()
+            ui::red(&ui::wrap(
+                &format!(
+                    "⚠ {} aksi hasil tidak diketahui — periksa sebelum mengulang aksi itu",
+                    unknown.len()
+                ),
+                ui::term_width(),
+                "",
             ))
         );
     }
@@ -860,7 +899,14 @@ fn cmd_status(app: &App) -> i32 {
         for e in &errors {
             println!("{}", human_log_line(app, e));
         }
-        println!("{}", ui::gray("Detail: `neko logs --errors`"));
+        println!(
+            "{}",
+            ui::gray(&ui::wrap(
+                "Detail: `neko logs --errors`",
+                ui::term_width(),
+                ""
+            ))
+        );
     }
     0
 }
@@ -1149,6 +1195,27 @@ fn set_model_tested(app: &mut App, model: &str) -> i32 {
     0
 }
 
+fn parse_manual_model(input: &str) -> Option<String> {
+    let v = input.trim();
+    if v.is_empty() || v.chars().any(|c| c.is_whitespace()) {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+fn prompt_manual_model(current: &str) -> Option<String> {
+    print!(
+        "Ketik model manual (Enter = tetap {}): ",
+        if current.is_empty() { "-" } else { current }
+    );
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return None;
+    }
+    parse_manual_model(&line)
+}
+
 fn cmd_model(app: &mut App, args: &[String]) -> i32 {
     if let Some(m) = args.first() {
         return set_model_tested(app, m);
@@ -1162,38 +1229,50 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
         return 0;
     }
     let key = app.secrets.get(&p.api_key_env);
-    println!("Mengambil daftar model...");
-    let fetched = {
-        let _quiet = ui::NoEchoGuard::enter();
-        provider::list_models(&p, key.as_deref(), &[])
-    };
-    ui::clear_line();
-    match fetched {
+    // Fetch timeout pendek + spinner; gagal/kosong -> ketik manual.
+    match ui::fetch_models(&p, key.as_deref()) {
         Ok(models) if !models.is_empty() => match ui::pick_model(&models, &p.model, &p.name) {
             Some(model) if model != p.model => set_model_tested(app, &model),
-            _ => {
-                ui::clear_line();
+            Some(_) => {
                 println!(
                     "Model aktif: {}",
                     ui::cyan(&ui::display_model(&p.name, &p.model))
                 );
                 0
             }
+            None => {
+                println!(
+                    "Dibatalkan. Model aktif: {}",
+                    ui::cyan(&ui::display_model(&p.name, &p.model))
+                );
+                0
+            }
         },
         Ok(_) => {
-            println!(
-                "Daftar model kosong. Model aktif: {}",
-                ui::cyan(&ui::display_model(&p.name, &p.model))
-            );
-            0
+            println!("Daftar model kosong dari provider.");
+            match prompt_manual_model(&p.model) {
+                Some(m) if m != p.model => set_model_tested(app, &m),
+                _ => {
+                    println!(
+                        "Model aktif: {}",
+                        ui::cyan(&ui::display_model(&p.name, &p.model))
+                    );
+                    0
+                }
+            }
         }
         Err(e) => {
             eprintln!("Gagal mengambil daftar model: {}", e.message);
-            println!(
-                "Model aktif: {}",
-                ui::cyan(&ui::display_model(&p.name, &p.model))
-            );
-            3
+            match prompt_manual_model(&p.model) {
+                Some(m) if m != p.model => set_model_tested(app, &m),
+                _ => {
+                    println!(
+                        "Model aktif: {}",
+                        ui::cyan(&ui::display_model(&p.name, &p.model))
+                    );
+                    3
+                }
+            }
         }
     }
 }
@@ -2401,6 +2480,13 @@ fn cmd_restore(app: &App, args: &[String]) -> i32 {
     }
 }
 
+fn approval_choice(line: &str) -> i32 {
+    match line.trim().to_lowercase().as_str() {
+        "1" | "y" | "yes" | "ya" => 1,
+        "2" | "selamanya" | "always" => 2,
+        _ => 0,
+    }
+}
 fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
     // 1 = sekali, 2 = selamanya, 0 = tolak
     if !std::io::stdin().is_terminal() {
@@ -2422,11 +2508,7 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
     if std::io::stdin().read_line(&mut line).is_err() {
         return 0;
     }
-    let choice = match line.trim().to_lowercase().as_str() {
-        "1" | "y" | "yes" | "ya" => 1,
-        "2" | "selamanya" | "always" => 2,
-        _ => 0,
-    };
+    let choice = approval_choice(&line);
     LogRecord::new(
         "info",
         "cli",
@@ -2502,7 +2584,7 @@ impl TurnState {
 }
 
 fn make_callbacks(
-    app_paths: &Paths,
+    db: &store::Db,
     yes: bool,
     json_mode: bool,
 ) -> (
@@ -2525,7 +2607,7 @@ fn make_callbacks(
     let tool_start: Rc<RefCell<Option<std::time::Instant>>> = Rc::new(RefCell::new(None));
     let ts = tool_start.clone();
     let always: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
-    let paths_home = app_paths.home.clone();
+    let db_approve = db.clone();
     let cb = agent::AgentCallbacks {
         on_delta: Box::new(move |d| {
             let mut st = st1.borrow_mut();
@@ -2587,13 +2669,10 @@ fn make_callbacks(
                 1 => true,
                 2 => {
                     always.borrow_mut().insert(hash.to_string());
-                    let paths = Paths {
-                        home: paths_home.clone(),
-                    };
-                    match store::open(&paths.db()) {
-                        Ok(db) => crate::agent::record_always_approval(&db, hash),
-                        Err(e) => eprintln!("gagal menyimpan izin selamanya: {}", e),
-                    }
+                    // DB yang sama (bukan store::open baru yang me-reset
+                    // tugas running) + label agar /permissions terbaca.
+                    store::record_always_label(&db_approve, hash, summary);
+                    crate::agent::record_always_approval(&db_approve, hash);
                     true
                 }
                 _ => false,
@@ -2628,8 +2707,9 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
     }
     // Interupsi basi dari turn/proses sebelumnya tidak meracuni tugas ini.
     agent::INTERRUPT.store(false, Ordering::SeqCst);
+    reset_ctrl_c_count();
     let session = store::create_session(&app.db, None, &util::truncate(&goal, 60), "main");
-    let (mut cb, turn) = make_callbacks(&app.paths, yes, json_mode);
+    let (mut cb, turn) = make_callbacks(&app.db, yes, json_mode);
     let out = {
         // Log warn/error tidak bocor ke terminal/JSON selama tugas jalan.
         let _guard = StderrGuard::new();
@@ -2647,6 +2727,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
         })
     };
     agent::INTERRUPT.store(false, Ordering::SeqCst);
+    reset_ctrl_c_count();
     // Spinner mati + jawaban tercetak sekali (stream atau final, bukan dua-duanya).
     turn.borrow_mut().finish(&out);
     drop(cb);
@@ -2808,6 +2889,70 @@ fn cmd_settings(app: &mut App, arg: Option<&str>) {
     }
 }
 
+/// /permissions: daftar izin selamanya (aksi persis) dan cabut dengan
+/// nomor/prefix hash/all. Izin config permissions.allow tidak diubah di sini.
+fn cmd_permissions(app: &mut App, arg: Option<&str>) {
+    let arg = arg.unwrap_or("").trim();
+    let list = store::list_always_approvals(&app.db);
+    let selector = arg
+        .strip_prefix("revoke ")
+        .or_else(|| arg.strip_prefix("cabut "))
+        .or_else(|| arg.strip_prefix("hapus "))
+        .map(|v| v.trim());
+    if let Some(sel) = selector {
+        match store::resolve_always_selector(&list, sel) {
+            Ok(hashes) => {
+                let mut revoked = 0;
+                for h in &hashes {
+                    if store::revoke_always_approval(&app.db, h) {
+                        revoked += 1;
+                    }
+                }
+                println!("{} {} izin selamanya dicabut.", ui::green("✓"), revoked);
+            }
+            Err(e) => println!("Tidak bisa mencabut: {}", e),
+        }
+        return;
+    }
+    if !arg.is_empty() && arg != "list" && arg != "daftar" {
+        println!("Pakai: /permissions · /permissions revoke <nomor|prefix-hash|all>");
+        return;
+    }
+    if list.is_empty() {
+        empty_state(
+            "Tidak ada izin selamanya.",
+            "Izin selamanya hanya untuk aksi persis yang pernah kamu setujui.",
+        );
+    }
+    for (i, v) in list.iter().enumerate() {
+        let label = v["label"].as_str().unwrap_or("");
+        let hash = v["hash"].as_str().unwrap_or("");
+        list_row(
+            &format!("{}.", i + 1),
+            if label.is_empty() {
+                "(tanpa label)"
+            } else {
+                label
+            },
+            &format!(
+                "hash {} · {} · cabut: /permissions revoke {}",
+                &hash[..hash.len().min(12)],
+                app.cfg.fmt_local(v["granted_ms"].as_i64().unwrap_or(0)),
+                i + 1
+            ),
+        );
+    }
+    if !app.cfg.permissions.allow.is_empty() {
+        println!(
+            "{}",
+            ui::gray(&format!(
+                "Izin config permissions.allow (tidak diubah di sini): {}",
+                app.cfg.permissions.allow.join(", ")
+            ))
+        );
+    }
+}
+
 fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
     ensure_gateway(app);
     // first run opens setup
@@ -2822,7 +2967,13 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         .provider_for_role("brain")
         .map(|p| ui::display_model(&p.name, &p.model))
         .unwrap_or_else(|| "belum diatur — /settings".into());
-    let mut session = store::create_session(&app.db, None, "utama", "main");
+    // Resume sesi CLI terakhir; sesi baru hanya bila belum ada / /new.
+    let resumed = store::cli_session_resume(&app.db);
+    let mut session = match &resumed {
+        Some(id) => id.clone(),
+        None => store::create_session(&app.db, None, "utama", "main"),
+    };
+    store::cli_session_remember(&app.db, &session);
     if narrow() {
         println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
         list_row("•", "Model", &model);
@@ -2841,6 +2992,12 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         );
     }
     println!("{}", ui::footer());
+    if resumed.is_some() && store::session_node_count(&app.db, &session) > 0 {
+        println!(
+            "{}",
+            ui::gray("Melanjutkan sesi terakhir. /new untuk sesi baru.")
+        );
+    }
     let mut editor = ui::LineEditor::new();
     let mut last_goal = String::new();
     loop {
@@ -2861,8 +3018,10 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 "exit" | "quit" => return 0,
                 "new" => {
                     session = store::create_session(&app.db, None, "utama", "main");
+                    store::cli_session_remember(&app.db, &session);
                     println!("{}", ui::gray("Sesi baru."));
                 }
+                "permissions" => cmd_permissions(app, parts.get(1).copied()),
                 "status" => {
                     cmd_status(app);
                 }
@@ -2915,7 +3074,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                     cmd_cron(app, &["list".into()]);
                 }
                 other => println!(
-                    "Slash tidak dikenal: /{} — /new /status /model /stop /retry /logs /doctor /settings /skills /memory /cron /exit",
+                    "Slash tidak dikenal: /{} — /new /status /model /stop /retry /logs /doctor /settings /skills /memory /cron /permissions /exit",
                     other
                 ),
             }
@@ -2930,7 +3089,8 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
 fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
     println!("{}", ui::neko_label());
     agent::INTERRUPT.store(false, Ordering::SeqCst);
-    let (mut cb, turn) = make_callbacks(&app.paths, false, false);
+    reset_ctrl_c_count();
+    let (mut cb, turn) = make_callbacks(&app.db, false, false);
     let out = {
         // Log tidak bocor ke chat selama turn berjalan; ketikan saat
         // menunggu tidak mengotori output dan tidak bocor ke prompt.
@@ -2949,6 +3109,7 @@ fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
         })
     };
     agent::INTERRUPT.store(false, Ordering::SeqCst);
+    reset_ctrl_c_count();
     // Spinner mati semua jalur; baris terakhir tidak hilang; tidak dobel.
     turn.borrow_mut().finish(&out);
     drop(cb);
@@ -2966,5 +3127,43 @@ fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
                 &out.text
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ctrl_c_kedua_paksa_keluar() {
+        assert_eq!(
+            signal_action(libc::SIGINT, true, 0),
+            SignalAction::InterruptTask
+        );
+        assert_eq!(
+            signal_action(libc::SIGINT, true, 1),
+            SignalAction::ForceExit(130),
+            "Ctrl-C kedua tidak memaksa keluar"
+        );
+        assert_eq!(
+            signal_action(libc::SIGINT, false, 0),
+            SignalAction::ForceExit(130)
+        );
+        assert_eq!(
+            signal_action(libc::SIGTERM, true, 0),
+            SignalAction::ForceExit(143)
+        );
+    }
+    #[test]
+    fn model_manual_dan_pilihan_approval() {
+        assert_eq!(
+            parse_manual_model("  model-x  ").as_deref(),
+            Some("model-x")
+        );
+        assert_eq!(parse_manual_model(""), None);
+        assert_eq!(parse_manual_model("dua kata"), None);
+        assert_eq!(approval_choice("1"), 1);
+        assert_eq!(approval_choice("2"), 2);
+        assert_eq!(approval_choice("3"), 0);
+        assert_eq!(approval_choice(""), 0);
     }
 }
