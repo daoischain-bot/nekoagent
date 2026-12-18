@@ -426,17 +426,6 @@ pub fn tool_card(ok: bool, label: &str, dur: Option<Duration>) -> String {
         format!("  {} {} {}{}", gray("└"), red("✗"), red(&shown), gray(&d))
     }
 }
-pub fn tool_running(label: &str) -> String {
-    format!(
-        "  {} {} {}",
-        gray("└"),
-        cyan("◐"),
-        cyan(&ellipsize(
-            &crate::log::redact(label),
-            term_width().saturating_sub(8).max(1)
-        ))
-    )
-}
 pub fn notify_ok(msg: &str, action: Option<&str>) -> String {
     notify("✓", msg, action, green)
 }
@@ -498,6 +487,66 @@ fn strip_leading_icons(s: &str) -> &str {
     }
 }
 
+/// Wrap yang memecah token lebih panjang dari lebar baris (path panjang
+/// di kotak approval): tidak ada baris yang meluber keluar bingkai.
+pub fn wrap_hard(s: &str, width: usize) -> String {
+    let width = width.max(1);
+    let mut out: Vec<String> = Vec::new();
+    for para in s.lines() {
+        if para.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        for word in para.split_whitespace() {
+            let mut rest: Vec<char> = word.chars().collect();
+            loop {
+                let rest_w: usize = rest.iter().map(|c| char_width(*c)).sum();
+                let sep = if cur.is_empty() { 0 } else { 1 };
+                if cur_w + sep + rest_w <= width {
+                    if sep == 1 {
+                        cur.push(' ');
+                        cur_w += 1;
+                    }
+                    cur.extend(rest.iter());
+                    cur_w += rest_w;
+                    break;
+                }
+                let avail = width.saturating_sub(cur_w + sep);
+                if avail == 0 {
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                    continue;
+                }
+                if sep == 1 {
+                    cur.push(' ');
+                }
+                let mut taken = 0usize;
+                let mut n = 0usize;
+                while n < rest.len() && taken + char_width(rest[n]) <= avail {
+                    taken += char_width(rest[n]);
+                    n += 1;
+                }
+                if n == 0 {
+                    n = 1;
+                }
+                cur.extend(rest[..n].iter());
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+                rest = rest[n..].to_vec();
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out.join("\n")
+}
+
 fn boxed(title: &str, body: &[String], color: fn(&str) -> String) -> String {
     boxed_width(title, body, color, term_width())
 }
@@ -536,7 +585,7 @@ fn boxed_width(title: &str, body: &[String], color: fn(&str) -> String, width: u
         }
     }
     for line in body {
-        for wl in wrap(line, inner, "").lines() {
+        for wl in wrap_hard(line, inner).lines() {
             out.push_str(&format!("{} {} {}\n", color("│"), pad(wl), color("│")));
         }
     }
@@ -597,7 +646,13 @@ pub fn approval_box(action: &str, risk: &str) -> String {
 }
 pub fn error_box(_code: &str, _trace: &str, _retry: Option<(u32, u32)>, message: &str) -> String {
     let clean = crate::log::redact(message);
-    let first = strip_leading_icons(clean.lines().next().unwrap_or("Terjadi error."));
+    let first = strip_leading_icons(
+        clean
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("Terjadi error."),
+    );
     let hint = if first.to_lowercase().contains("rate limit") {
         "Tunggu sebentar, atau /model"
     } else {
@@ -892,7 +947,7 @@ impl Spinner {
         let start = Instant::now();
         let handle = if std::io::stdout().is_terminal() {
             let stop2 = stop.clone();
-            let label = label.to_string();
+            let label = ellipsize(label, term_width().saturating_sub(12).max(8));
             Some(std::thread::spawn(move || {
                 let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut i = 0;
@@ -1020,6 +1075,72 @@ impl Default for LineEditor {
         Self::new()
     }
 }
+
+/// Frame editor di alt-screen: prompt satu baris tetap (rows-2), teks
+/// panjang digeser horizontal, statusline (rows-1, rows) digambar ulang
+/// tiap redraw. Redraw lama memakai ESC[J dari baris prompt yang
+/// menghapus statusline di bawahnya; frame ini tidak pernah menghapus
+/// ke bawah prompt.
+pub fn editor_frame_alt(
+    rows: usize,
+    width: usize,
+    prompt_str: &str,
+    buf: &[char],
+    cursor: usize,
+    status: &str,
+) -> String {
+    let rows = rows.max(8);
+    let w = width.max(10);
+    let text: String = buf
+        .iter()
+        .map(|c| match c {
+            '\n' => '⏎',
+            '\t' => ' ',
+            c => *c,
+        })
+        .collect();
+    let prompt_w = visible_len(prompt_str);
+    let avail = w.saturating_sub(prompt_w).max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let cur_w: usize = chars[..cursor.min(chars.len())]
+        .iter()
+        .map(|c| char_width(*c))
+        .sum();
+    // Jendela horizontal: kursor selalu terlihat.
+    let mut start = 0usize;
+    let mut start_w = 0usize;
+    while cur_w - start_w >= avail && start < chars.len() {
+        start_w += char_width(chars[start]);
+        start += 1;
+    }
+    let mut shown = String::new();
+    let mut shown_w = 0usize;
+    for c in &chars[start..] {
+        let cw = char_width(*c);
+        if shown_w + cw > avail {
+            break;
+        }
+        shown.push(*c);
+        shown_w += cw;
+    }
+    let mut sl = status.lines();
+    let s1 = sl.next().unwrap_or("");
+    let s2 = sl.next().unwrap_or("");
+    let col = prompt_w + (cur_w - start_w);
+    format!(
+        "\x1b[{};1H\x1b[K{}{}\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b[{};{}H",
+        rows - 2,
+        prompt_str,
+        shown,
+        rows - 1,
+        s1,
+        rows,
+        s2,
+        rows - 2,
+        col + 1
+    )
+}
+
 impl LineEditor {
     pub fn new() -> Self {
         let mut history = Vec::new();
@@ -1095,7 +1216,19 @@ impl LineEditor {
         let mut hist_idx: Option<usize> = None;
         let mut saved = String::new();
         let mut prev_rows = 1usize;
-        let redraw = |buf: &[char], cursor: usize, prev_rows: &mut usize| {
+        let alt = self.alt_screen;
+        let status = self.status.clone();
+        let redraw = move |buf: &[char], cursor: usize, prev_rows: &mut usize| {
+            if alt {
+                let (w, rows) = term_size();
+                print!(
+                    "{}",
+                    editor_frame_alt(rows, w, prompt_str, buf, cursor, &status)
+                );
+                let _ = std::io::stdout().flush();
+                *prev_rows = 1;
+                return;
+            }
             let w = term_width();
             let text: String = buf
                 .iter()
@@ -1153,7 +1286,13 @@ impl LineEditor {
             }
             match ev {
                 Key::Enter if !paste => {
-                    print!("\r\n");
+                    if self.alt_screen {
+                        let (_, rows) = term_size();
+                        print!("\x1b[{};1H\x1b[K{}", rows.max(8) - 2, prompt_str);
+                    } else {
+                        print!("\r\n");
+                    }
+                    let _ = std::io::stdout().flush();
                     break Some(buf.iter().collect::<String>());
                 }
                 Key::Enter => {
@@ -1162,14 +1301,18 @@ impl LineEditor {
                 }
                 Key::CtrlC => match ctrl_c_editor_action(buf.is_empty(), self.ctrl_c_armed) {
                     CtrlCAction::Exit => {
-                        print!("^C\r\n");
+                        if !self.alt_screen {
+                            print!("^C\r\n");
+                        }
                         self.ctrl_c_armed = false;
                         break None;
                     }
                     CtrlCAction::CancelLine => {
-                        print!("^C\r\n");
-                        if buf.is_empty() {
-                            print!("Ctrl-C sekali lagi untuk keluar.\r\n");
+                        if !self.alt_screen {
+                            print!("^C\r\n");
+                            if buf.is_empty() {
+                                print!("Ctrl-C sekali lagi untuk keluar.\r\n");
+                            }
                         }
                         self.ctrl_c_armed = true;
                         break Some(String::new());
@@ -1254,7 +1397,7 @@ impl LineEditor {
                             .iter()
                             .filter(|c| c.starts_with(&cur))
                             .collect();
-                        if !opts.is_empty() {
+                        if !opts.is_empty() && !self.alt_screen {
                             print!(
                                 "\r\n{}\r\n",
                                 opts.iter().map(|c| **c).collect::<Vec<_>>().join("  ")
@@ -2386,5 +2529,48 @@ mod tests {
             out
         );
         assert!(out.contains("Jalankan perintah"));
+    }
+    #[test]
+    fn kotak_approval_path_panjang_tidak_meluber() {
+        let b = approval_box(
+            "bash (destruktif): rm -rf /data/data/com.termux/files/home/.nekoagent/skills/pelajaran-tai && ls -la /data/data/com.termux/files/home/.nekoagent/skills/",
+            "tinggi",
+        );
+        for line in b.lines() {
+            assert!(
+                visible_len(line) <= term_width().clamp(10, 72),
+                "baris meluber {}: {line}",
+                visible_len(line)
+            );
+        }
+        let hard = wrap_hard("/data/data/com.termux/files/home/.nekoagent/skills/", 20);
+        assert!(hard.lines().all(|l| visible_len(l) <= 20));
+    }
+    #[test]
+    fn editor_frame_alt_tidak_menghapus_statusline() {
+        let buf: Vec<char> = "hapus semua skill".chars().collect();
+        let f = editor_frame_alt(
+            30,
+            44,
+            "neko › ",
+            &buf,
+            buf.len(),
+            "NEKO v1  mock\nCampuran · utama",
+        );
+        assert!(!f.contains("\x1b[J"), "ESC[J menghapus statusline: {f:?}");
+        assert!(f.contains("NEKO v1"), "statusline baris 1 hilang");
+        assert!(f.contains("Campuran"), "statusline baris 2 hilang");
+        assert!(f.contains("hapus semua skill"));
+        assert!(
+            f.ends_with("\x1b[28;25H"),
+            "kursor harus di baris prompt: {f:?}"
+        );
+        // Teks lebih panjang dari lebar: jendela horizontal, kursor terlihat.
+        let long: Vec<char> = "x".repeat(100).chars().collect();
+        let f2 = editor_frame_alt(30, 44, "neko › ", &long, 100, "a\nb");
+        assert!(
+            f2.ends_with("\x1b[28;45H") || f2.contains("\x1b[28;"),
+            "{f2:?}"
+        );
     }
 }
