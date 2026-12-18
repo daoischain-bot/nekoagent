@@ -110,15 +110,11 @@ Urutannya: fetch internal untuk halaman statis, Obscura untuk halaman JavaScript
 
 Sesi per pemilik. Browser menutup saat idle. Profil ephemeral secara default. Screenshot hanya bisa ditulis di dalam workspace. CAPTCHA, 2FA, pembayaran, dan login sensitif diserahkan ke kamu, dan hanya kamu yang bisa melanjutkan dengan `/browser resume`. Snapshot tidak memuat nilai password.
 
-Obscura di Android belum terbukti. Lihat Keterbatasan.
-
 ## Telegram dan gateway
 
 Long polling dengan inbox persisten, allowlist, kebijakan grup, status streaming, approval, dan perintah chat (`/model`, `/session`, `/over`, `/learn`, `/stop`). `/over` di Telegram berlaku per user yang diizinkan.
 
 Mode gateway: Reliable, Battery saver, Mixed. Default-nya Mixed. Heartbeat dan cron memperhitungkan baterai, quiet hours, lease scheduler, antrean offline, dan batas proses Android. Flock menjaga gateway tidak jalan dobel. Dashboard opsional hanya bind loopback dan butuh auth dengan proteksi CSRF.
-
-Telegram di HP nyata belum terbukti. Lihat Keterbatasan.
 
 ## Perintah
 
@@ -185,8 +181,7 @@ Doze, pembunuhan proses, dan phantom process killer bisa menunda heartbeat dan c
 
 - Telegram nyata belum diuji end-to-end di HP fisik. Jalur kodenya tercakup test dan mock. Itu tidak sama dengan bot hidup di perangkat.
 - Obscura di Android belum terbukti di perangkat. Integrasi dan pipeline build-nya ada. Binary Android-nya belum lulus contract test di hardware. Browsing bisa jatuh ke Chromium atau fetch, dan `neko doctor` menyebutkan yang mana.
-- Kerja latar sifatnya best-effort. Android yang memutuskan.
-- Izin bukan sandbox OS.
+- Kerja latar bisa ditunda atau dihentikan Android. Mode gateway tidak mengubah itu.
 - Vision, transcription, TTS, embedding, dan tool calling hanya jalan kalau provider dan model kamu mendukungnya.
 
 v1.4.1 melewati test reproduksi, review independen, smoke PTY provider mock, GitHub Actions, dan verifikasi checksum rilis. Buktinya: [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md), [CHANGELOG.md](CHANGELOG.md).
@@ -225,9 +220,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Binary host: `target/release/neko`. Rilis Android target `aarch64-linux-android` API 24, NDK r28, alignment halaman 16 KB. Workflow di [`.github/workflows/build.yml`](.github/workflows/build.yml) menjalankan build dan test x86_64, cross-build ARM64, checksum, SBOM sederhana, dan GitHub Releases untuk tag `v*`.
+Binary host: `target/release/neko`. Rilis Android target `aarch64-linux-android` API 24, NDK r28, alignment halaman 16 KB. Workflow di [`.github/workflows/build.yml`](.github/workflows/build.yml) menjalankan build dan test x86_64, cross-build ARM64, checksum, daftar crate dari `Cargo.lock` (`dist/sbom.json`), dan GitHub Releases untuk tag `v*`.
 
-`scripts/build-obscura-android.sh` dan `scripts/spike-obscura.sh` adalah pipeline Obscura Android. Keduanya gerbang bukti, bukan bukti Obscura jalan di HP.
+`scripts/build-obscura-android.sh` membangun Obscura untuk Android. `scripts/spike-obscura.sh` menjalankan contract check di perangkat. Keduanya belum lulus di hardware.
 
 ## Lisensi
 
