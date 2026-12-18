@@ -1,8 +1,6 @@
 # NekoAgent
 
-**Native Intelligence. Built for Android.**
-
-A native Rust AI agent runtime engineered for Termux and Android ARM64.
+An AI agent that runs in Termux on Android ARM64. One Rust binary, `neko`. You bring your own provider: base URL, API key, protocol, model. No provider is built in, and NekoRouter is not required.
 
 [English](README.md) · [Bahasa Indonesia](README.id.md)
 
@@ -11,158 +9,33 @@ A native Rust AI agent runtime engineered for Termux and Android ARM64.
 ![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)
 ![Android ARM64](https://img.shields.io/badge/Android-ARM64%20%2F%20Termux-green?logo=android)
 
-NekoAgent is a terminal-first AI agent runtime designed around the
-constraints and capabilities of Android phones running Termux. It ships as a
-single native Rust binary named `neko`, with configurable model providers,
-tool execution, persistent state and memory, reviewed skills, a full-screen
-terminal interface, and optional Telegram and gateway operation. The core
-agent needs no Python or Node runtime.
+Version documented here: v1.4.1. Data lives in `~/.nekoagent`. The core needs no Python or Node.
 
-There is no forced built-in provider. You configure your own endpoint, API
-key, protocol, and model. NekoAgent works independently of NekoRouter and
-every other gateway service; no NekoRouter server or account is required.
-
-Documented version: **v1.4.1**.
-
-> **Read this before relying on it**
->
-> - **Telegram has not yet been tested end-to-end on a physical phone.**
->   The paths are covered by code, tests, and mocks, not by a proven live
->   bot on a real device.
-> - **Obscura on Android has not yet been proven on a device.** The
->   integration and build pipeline exist, but the Android binary has not
->   passed contract tests on hardware. Browsing may fall back to Chromium
->   or internal fetch, and `neko doctor` reports the state.
-> - **Android background limits apply.** Doze, process killing, and
->   phantom-process limits can delay heartbeat/cron or stop background
->   work. Gateway modes adapt; they do not promise server-like always-on
->   behavior.
-> - **Approval is not sandboxing.** NekoAgent runs with the same Termux
->   user privileges as the shell and tools it invokes. Its permission
->   prompts are an application policy gate, not OS-level isolation.
-
-## Key capabilities
-
-- **Native runtime** — one Rust binary for Termux on Android ARM64
-  (`aarch64`), local SQLite state, data in `~/.nekoagent` by default.
-- **Your provider, your model** — OpenAI Chat Completions, OpenAI
-  Responses, Anthropic Messages, and Gemini GenerateContent protocols,
-  with capability-aware streaming, tool calling, vision, transcription,
-  TTS, and embeddings.
-- **Agent tools** — shell, files, git, web fetch and search, browser, MCP,
-  LSP, subagents, and Termux:API, behind action-bound approval.
-- **Memory and skills** — core, recall, and archival memory; `SKILL.md`
-  skills that are hash-pinned and reviewed before activation; learning
-  that proposes changes instead of applying them silently.
-- **Terminal-first interface** — full-screen TUI with streaming answers,
-  slash commands, session resume, and compact tool cards.
-- **Phone-aware operation** — Telegram gateway with Reliable, Battery
-  saver, and Mixed modes, heartbeat and cron that account for battery and
-  Android process limits, structured logging, backup/restore, and
-  diagnostics through `neko doctor`.
-
-## Architecture overview
-
-```text
-CLI/TUI ───────┐
-Telegram ──────┼──> Agent loop ──> Custom provider (your endpoint)
-Cron/heartbeat ┘        │
-                        ├── Tools, browser, MCP, LSP, subagent
-                        ├── Memory, skills, learning, eval
-                        └── SQLite state, intent log, scheduler
-
-Gateway ──> Telegram polling, heartbeat, cron, optional dashboard
-Doctor ───> Configuration, provider, storage, browser, Android
-```
-
-The gateway is the long-running process for Telegram, heartbeat, and cron,
-and it holds a lock so it never runs twice. State lives in SQLite with an
-intent log, so tasks can resume after the process stops or Android kills
-it. Main modules in `src/`:
-
-- `agent.rs` — agent loop, approval, interrupt, subagents.
-- `provider.rs` — custom provider protocols and capability probing.
-- `tools.rs` — tool definitions, permission policy, execution.
-- `ui.rs`, `setup.rs` — TUI, editor, picker, two-step setup.
-- `telegram.rs`, `scheduler.rs` — gateway, cron, heartbeat, queues.
-- `memory.rs`, `skills.rs`, `learning.rs` — memory, skills, reflection,
-  eval.
-- `browser.rs`, `mcp.rs` — CDP browser, MCP, LSP.
-- `store.rs` — SQLite, sessions, tasks, intent.
-- `backup.rs`, `doctor.rs`, `dashboard.rs`, `log.rs` — backup/restore/
-  update, diagnostics, local dashboard, logging.
-
-## Installation on Termux
-
-Official releases target `aarch64`/`arm64` devices:
+## Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/daoischain-bot/nekoagent/main/install.sh | sh
 ```
 
-The installer checks the ARM64 architecture, downloads the latest release
-binary, requires checksum verification before installing, places the binary
-at `$PREFIX/bin/neko`, creates the data directory at `~/.nekoagent` without
-deleting existing data, then runs interactive setup when a terminal is
-available or `neko setup --skip-all` when it is not.
+The installer checks for ARM64, downloads the latest release, verifies its checksum, and puts the binary at `$PREFIX/bin/neko`. Existing data in `~/.nekoagent` is kept. If a terminal is available it runs setup; otherwise it runs `neko setup --skip-all`.
 
-Download sources can be overridden with `NEKO_RELEASE_URL` and
-`NEKO_CHECKSUM_URL`. The data directory can be overridden with `NEKO_HOME`.
-Obscura is optional at install time (`NEKO_OBSCURA_URL` plus its checksum);
-without it, browsing falls back to Chromium or internal fetch.
+`NEKO_RELEASE_URL` and `NEKO_CHECKSUM_URL` override the download source. `NEKO_HOME` overrides the data directory. Obscura is optional at install time (`NEKO_OBSCURA_URL` plus its checksum). Without it, browsing uses Chromium or plain fetch.
 
-## Initial setup
+## Setup
 
 ```sh
 neko setup
 ```
 
-Setup asks only for what must come from you, in two steps. Every step can
-be skipped and finished later.
+Two steps. Both can be skipped and finished later.
 
-### 1. Provider
+Provider first. Enter the base URL and API key, pick a model from the list fetched from your provider, or type a model name if the fetch fails. The API key is shown as you type, so do this where nobody can see your screen. Setup probes the provider before it calls the model ready. A saved model that failed the probe is reported as saved, not working. Press Enter on the base URL to skip. Without a provider the agent cannot answer, but setup and `neko doctor` still open.
 
-```text
-[1/2] Provider
-Base URL (Enter = skip): https://...
-API key: ...
-Fetching model list...
-Choose main model: ...
-```
+Telegram second. Bot token and your user ID, or Enter to skip. Telegram stays off until both are set.
 
-- The API key is shown as typed, by design. Type it where nobody can see
-  your screen.
-- The model list is fetched from your provider and chosen with
-  type-to-search. If fetching fails or returns nothing, the model name can
-  be typed manually.
-- A saved model is distinguished from a proven working model. The provider
-  step only completes after a successful provider probe.
-- Pressing Enter on the base URL skips the provider. The agent cannot
-  think until a provider is configured, but setup and doctor still open.
+Everything else has defaults: the workspace is created for you, gateway mode is Mixed, heartbeat, cron, memory, learning, and logging use built-in values. Change them later with `/settings`, CLI commands, or `config.toml`.
 
-### 2. Telegram
-
-```text
-[2/2] Telegram
-Bot token (Enter = skip): ...
-Your user ID: ...
-```
-
-- The token and user ID are only needed for the Telegram bot.
-- Pressing Enter skips Telegram; the CLI still works.
-- Telegram is not enabled unless the token and allowlist are complete.
-- As noted above, real Telegram use on a phone is not yet validated
-  end-to-end.
-
-Everything else uses automatic defaults: the workspace is created by the
-agent, tools and features follow provider and device capabilities, the
-gateway uses Mixed mode, and heartbeat, cron, memory, learning, and logging
-use built-in values. Advanced settings can be changed through `/settings`,
-related CLI commands, or `config.toml`.
-
-Non-interactive setup reads secrets from named environment variables and
-stores them in `secrets.toml`. Do not put API keys or tokens in
-`config.toml`.
+Non-interactive setup takes secrets from environment variables and stores them in `secrets.toml`. Keep keys and tokens out of `config.toml`.
 
 ```sh
 neko setup --skip-all
@@ -176,30 +49,20 @@ neko setup \
   --allowlist 123456789
 ```
 
-## Quick start
+## Use
 
 ```sh
-neko                 # enter the chat TUI
-neko chat            # same as above
-neko doctor          # passive diagnostics
-neko doctor --deep   # active, deep diagnostics
-neko status          # agent state summary
+neko                 # chat
+neko doctor          # check config, provider, storage, browser, Android
+neko doctor --deep   # active checks
+neko status
 neko gateway start   # Telegram, heartbeat, cron, dashboard if enabled
-```
-
-One-shot tasks without opening chat:
-
-```sh
 neko run "summarize README.md"
 printf '%s\n' "check this project status" | neko run
 neko run --json "list the files in the workspace"
 ```
 
-## Terminal interface
-
-On an interactive terminal, `neko` enters a full-screen TUI using the
-alternate screen. Shell history is not mixed into the chat area and returns
-unchanged after exit.
+Chat opens a full-screen TUI on the alternate screen. Your shell history is untouched and comes back when you exit.
 
 ```text
 ────────────────────────────────
@@ -213,110 +76,51 @@ neko › type a message...
 model · Mixed · battery · tokens
 ```
 
-- The top rule and title mark that you are inside NekoAgent.
-- The prompt sits above the statusline, separated by a rule.
-- The statusline shows model, gateway mode, battery, tokens, and the
-  `/over` marker when active, adapting to screen width.
-- Colored rendering with resize support, a mid-line cursor editor, input
-  history, slash-command autocomplete, multi-line paste, streaming
-  answers, compact tool cards, and one consistent notification style.
-- `NO_COLOR` is honored. Non-TTY mode uses plain text output.
-- The last session resumes automatically; `/new` starts a new session.
+The last session resumes on its own. `/new` starts another one. The editor supports mid-line cursor movement, input history, slash-command autocomplete, and multi-line paste. Answers stream in. Tool calls show as one line each with their duration. `NO_COLOR` turns color off. Non-TTY output is plain text.
 
-## Provider and model support
+Risky actions ask first: allow once, allow forever for that exact command, or reject. `/over` stops the prompts until you run `/over off` or exit. The statusline shows when it is on. It is never saved to config. `/permissions` lists forever permissions and revokes them.
 
-NekoAgent has no built-in provider and no preferred gateway. Any endpoint
-that speaks one of the supported protocols can be configured with your own
-base URL, API key, and model:
+Slash commands: `/new`, `/session [id-prefix]`, `/model [name]`, `/over [off]`, `/permissions`, `/learn`, `/status`, `/stop`, `/retry`, `/settings`, `/skills`, `/memory`, `/cron`, `/logs`, `/doctor`, `/browser resume`, `/exit`.
 
-- Four protocols: OpenAI Chat Completions, OpenAI Responses, Anthropic
-  Messages, and Gemini GenerateContent.
-- Multiple providers with `brain`, `judge`, `vision`, `transcription`,
-  `tts`, `embedding`, and `fallback` roles.
-- Streaming, tool-calling, vision, transcription, TTS, and embedding
-  capabilities are capability-aware, each settable as `auto`, `true`, or
-  `false`. A feature that depends on the provider only works when the
-  provider actually supports it.
-- Model lists are fetched from the provider; the model can be changed from
-  setup, the CLI, or `/model` without deleting the session.
-- Probing distinguishes saved configuration from a proven working model.
-- Fallback happens only at safe boundaries, never in the middle of an
-  unfinished tool call.
+## Providers and models
 
-## Tools, memory, skills, learning, and browser
+Four protocols: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent. You can register several providers and give them roles: brain, judge, vision, transcription, tts, embedding, fallback.
 
-### Agent tools
+Streaming, tool calling, vision, transcription, TTS, and embeddings depend on the provider and model you picked. Each capability can be set to `auto`, `true`, or `false`. Probing reports what was proven. `/model` switches models without deleting the session. Fallback to another provider happens between turns, never in the middle of a tool call.
 
-- Agent loop with streaming, intent log, per-task interrupt, and state
-  that resumes after the process stops or Android kills it.
-- Shell, file, git, web fetch, web search, browser, MCP, LSP, subagent,
-  and Termux:API tools.
-- Automatic workspace at `~/.nekoagent/workspace` unless configured
-  otherwise.
-- Approval is bound to the displayed action. Forever permission applies to
-  the exact command and can be revoked through `/permissions`.
-- Tool arguments are redacted before display in the CLI or Telegram.
-- Subagents only receive a restricted subset of the parent's tools.
-- YAML recipes with TOML import for reusable workflows.
+## Tools
 
-### Memory, skills, and learning
+Shell, files, git, web fetch, web search, browser, MCP, LSP, subagents, Termux:API. The workspace is `~/.nekoagent/workspace` unless you configure another path.
 
-- Core, recall, and archival memory in Markdown plus SQLite FTS5, with
-  optional provider embeddings.
-- Core files whose hash changed are not loaded until reviewed and approved
-  through `neko memory approve-core`.
-- Memory search is limited to the owner's scope. Empty deletion is
-  rejected and mass deletion requires confirmation.
-- Skills are `SKILL.md` folders, hash-pinned, and go through review when
-  changed. A new skill only activates after explicit approval with
-  `neko skills approve <name>`.
-- Learning runs outside the immediate answer path for complex, failed,
-  corrected, or explicitly requested tasks. Background reflection respects
-  idle state, charging, battery, and token budgets.
-- Candidate code is a proposal awaiting human approval; patches, Cargo,
-  and binaries are never executed automatically.
-- Learning can also be triggered from chat with `/learn` or phrases such
-  as `pelajari itu`. Proposals are only promoted when evaluation against
-  the real proposal passes, and new skills still need human review.
+Approval is tied to the exact action shown. Tool arguments are redacted before they appear in the CLI or Telegram. Subagents get a subset of the parent's tools, never more. Recipes are YAML, with TOML import.
 
-### Browser
+State is SQLite with an intent log. If Android kills the process mid-task, the task resumes from recorded state instead of repeating actions whose result is unknown. `/stop` interrupts the running task.
 
-Designed browsing order:
+## Memory, skills, learning
 
-1. Internal fetch for static pages.
-2. Obscura as the intended primary browser for JavaScript and general
-   interaction.
-3. Headless Chromium through CDP as the second browser.
-4. Firefox or an external browser as fallback when configured.
+Memory has three layers: core, recall, archival. Markdown files plus SQLite FTS5. Provider embeddings are optional. Search only returns the owner's scope. Deleting with an empty query is rejected. Mass deletion asks for confirmation. If a core memory file changes on disk, it is not loaded again until you approve it with `neko memory approve-core`.
 
-The browser has per-owner sessions, idle-close, tab limits, ephemeral
-profiles by default, page snapshots, screenshots locked to the workspace,
-and human handoff for CAPTCHA, 2FA, payment, or sensitive login. Only a
-human can resume through `/browser resume`.
+Skills are folders with a `SKILL.md`. They are hash-pinned. A changed or new skill waits for review and only activates after `neko skills approve <name>`.
 
-Obscura's Android binary has not yet been proven to run and pass contract
-tests on a device, so treat that path as unverified until device evidence
-exists. Until then, browsing may fall back to Chromium or internal fetch
-and `neko doctor` reports the state.
+Learning does not run while you wait for an answer. Complex, failed, or corrected tasks queue a reflection. It runs later when the agent is idle, the phone is charging or the battery is high enough, and the token budget allows it. You can also ask directly: `/learn`, or say `pelajari itu` in chat. A proposal is promoted only if evaluation against the real proposal passes. New skills still need your approval. Candidate code is a proposal for you to read. It is never compiled or run automatically.
 
-## Telegram and gateway operation
+## Browser
 
-- Telegram long polling, persistent inbox, allowlist, group policy,
-  streaming status, approvals, and selected chat commands (`/model`,
-  `/session`, `/over`, `/learn`, `/stop`).
-- **Reliable**, **Battery saver**, and **Mixed** gateway modes; Mixed is
-  the default.
-- Heartbeat and cron respect battery, quiet hours, scheduler leases, the
-  offline queue, and Android process limits.
-- The gateway uses a lock (flock) so it never runs twice.
-- Optional local web dashboard, loopback only, with token/session auth and
-  CSRF protection.
+Order: internal fetch for static pages, Obscura for JavaScript pages, headless Chromium over CDP, then Firefox or an external browser if configured.
 
-Telegram support is implemented and mock-tested, but it has not yet been
-validated end-to-end with a real bot on a physical phone. Treat live
-Telegram operation as unverified until that test exists.
+Sessions are per owner. The browser closes when idle. Profiles are ephemeral by default. Screenshots can only be written inside the workspace. CAPTCHA, 2FA, payment, and sensitive logins hand off to you, and only you can resume with `/browser resume`. Snapshots do not contain password values.
 
-## CLI and slash-command reference
+Obscura on Android is not proven yet. See Limitations.
+
+## Telegram and gateway
+
+Long polling with a persistent inbox, allowlist, group policy, streaming status, approvals, and chat commands (`/model`, `/session`, `/over`, `/learn`, `/stop`). `/over` on Telegram applies per authorized user.
+
+Gateway modes: Reliable, Battery saver, Mixed. Mixed is the default. Heartbeat and cron account for battery, quiet hours, scheduler leases, the offline queue, and Android process limits. A flock keeps the gateway from running twice. The optional dashboard binds to loopback only and requires auth with CSRF protection.
+
+Telegram on a real phone is not proven yet. See Limitations.
+
+## Commands
 
 ```text
 neko                         Interactive chat/TUI
@@ -343,120 +147,74 @@ neko update [--check] [--channel URL] [--allow-downgrade]
 neko version
 ```
 
-Chat slash commands: `/new`, `/session [id-prefix]`, `/model [name]`,
-`/over [off]`, `/permissions`, `/learn`, `/status`, `/stop`, `/retry`,
-`/settings`, `/skills`, `/memory`, `/cron`, `/logs`, `/doctor`,
-`/browser resume`, `/exit`.
+Details: [docs/CLI.md](docs/CLI.md).
 
-By default, risky actions ask permission in chat: allow once, allow
-forever for that exact command, or reject. `/over` skips permission prompts
-while active; its marker shows in the statusline, the state lives only in
-the running session/process and is never saved permanently, and `/over off`
-restores normal permission mode. On Telegram, `/over` applies per
-authorized user.
-
-Full details are in [docs/CLI.md](docs/CLI.md).
-
-## Data layout and security model
-
-Default state lives in `~/.nekoagent`:
+## Data and security
 
 ```text
 ~/.nekoagent/
 ├── config.toml          Non-secret settings
 ├── secrets.toml         Secrets, mode 0600
 ├── state.sqlite         Sessions, tasks, intent, memory, runtime state
-├── workspace/           Automatic work workspace
+├── workspace/           Work workspace
 ├── memory/              Markdown memory
-├── skills/              Installed skills and skills awaiting review
+├── skills/              Skills, including ones awaiting review
 ├── recipes/             Recipes
 ├── artifacts/           Task artifacts
 ├── snapshots/           Recovery snapshots
 └── logs/                Structured logs
 ```
 
-- Secrets are separate from ordinary configuration in `secrets.toml` and
-  redacted before logs and notifications, including passwords and
-  passphrases.
-- Risky actions ask permission unless `/over` is active or forever
-  permission was granted for that exact command.
-- Reading secrets through shell expansion, file sweeps, and git diffs that
-  could leak secrets requires permission unless `/over` is active.
-- MCP tool definitions are hash-pinned; changes freeze until manually
-  unfrozen with a reviewed hash.
-- Changed skills go through review and never activate on their own.
-- The browser is per-owner, handoff is resumed only by a human, and
-  snapshots never contain password values.
-- Backup is a `tar.gz` archive with manifest and hashes; secrets are
-  included only when explicitly requested, with optional passphrase
-  encryption. Restore uses staging and rollback, rejects files outside the
-  manifest, removes forever permissions from the archive, clears old WAL
-  files, pauses cron, and never silently overwrites active secrets or
-  revives archive secrets, active cron, or old queues.
-- The dashboard is loopback only and requires authentication.
-- Structured JSONL logging records errors from system to chat level with
-  component, stable code, trace, task, and session. Raw logs are not
-  printed into chat; details are available through `neko logs`.
+Secrets stay in `secrets.toml` and are redacted from logs and notifications, passphrases included. Reading secrets through shell expansion, file sweeps, or git diffs asks for permission unless `/over` is on. MCP tool definitions are hash-pinned. If a definition changes, the tool freezes until you unfreeze it with a hash you reviewed.
 
-**This is not a sandbox.** NekoAgent runs with the same Termux user
-privileges as the shell and tools it invokes. Approval is an application
-policy gate, not operating-system sandboxing or container isolation. Use
-`/over` and forever permissions only when you trust the task and the model.
+Backup is a `tar.gz` with a manifest and hashes. Secrets are included only if you ask, with optional passphrase encryption. Restore stages files first and rolls back on failure. It rejects files outside the manifest, drops forever permissions from the archive, clears old WAL files, pauses cron, and does not revive archive secrets, active cron, or old queues.
 
-## Android behavior and operational limitations
+Logs are structured JSONL with component, error code, trace, task, and session. Raw log lines do not print into chat. Read them with `neko logs`.
 
-- Termux/Android detection, battery state, wake-lock, phantom-process
-  awareness, process budget, notifications, and opening URLs through
-  Termux:API.
-- `neko doctor` checks configuration, provider, Telegram, SQLite, storage,
-  browser, Android/Termux, battery, phantom processes, update, and
-  unconfigured sections. Skipped sections are reported as unconfigured,
-  not disguised as success.
-- Verified update design uses an Ed25519 manifest, pinned signer,
-  checksum, anti-downgrade, atomic install, health check, and rollback.
-  The channel and signer public key must be configured by the user before
-  it can be used.
-- Android can delay heartbeat/cron, kill background processes, or limit
-  child processes through Doze and the phantom process killer. Gateway
-  modes adapt behavior to battery and process limits, but no mode promises
-  server-like always-on processes on a phone.
+This is not a sandbox. NekoAgent runs as your Termux user, same as the shell and tools it calls. Approval prompts are a policy check inside the app, not OS isolation. Use `/over` only when you trust the task and the model.
 
-## Testing status and known limitations
+## Android limits
 
-v1.4.1 went through reproduction tests, independent review, mock-provider
-PTY smoke tests, GitHub Actions, and release binary and checksum
-verification. Details are in [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md)
-and [CHANGELOG.md](CHANGELOG.md).
+`neko doctor` checks configuration, provider, Telegram, SQLite, storage, browser, Android and Termux, battery, phantom processes, update, and anything you skipped. Skipped sections are reported as unconfigured.
 
-- **Real Telegram has not been tested end-to-end on a phone.** Telegram
-  paths are tested through code, tests, and mocks, but not yet proven
-  comprehensively with a real bot and device.
-- **Obscura Android has not been tested end-to-end on a phone.** The
-  integration and build/spike pipeline exist, but the Obscura Android
-  binary has not yet been proven to run and pass contract tests on a
-  device. Until that evidence exists, browsing may fall back to Chromium
-  or internal fetch and doctor reports the state.
-- **Android background execution is best-effort.** Doze, process killing,
-  and phantom-process limits can delay or stop heartbeat, cron, and other
-  background work.
-- **Approval is not OS sandboxing**, as described in the security model
-  above.
-- Provider-dependent features (vision, transcription, TTS, embeddings,
-  tool calling) work only when the configured provider and model actually
-  support them; probing reports what was proven, not what was saved.
+Updates use an Ed25519-signed manifest with a pinned signer, checksum, anti-downgrade, atomic install, health check, and rollback. You have to configure the channel and signer public key before any of that works.
 
-## Documentation
+Doze, process killing, and the phantom process killer can delay heartbeat and cron or stop background work outright. Gateway modes adjust to battery and process limits. None of them makes a phone behave like a server.
 
-- [docs/CLI.md](docs/CLI.md) — commands, slash commands, non-interactive
-  setup, doctor, backup/restore/update, exit codes.
-- [docs/CONFIG.md](docs/CONFIG.md) — provider, tools, browser, Telegram,
-  gateway, memory, learning, dashboard, update, logging, MCP, LSP, and
-  multi-agent configuration.
-- [docs/LOGGING.md](docs/LOGGING.md) — log format, rotation, redaction.
-- [CHANGELOG.md](CHANGELOG.md) — change history.
-- [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md) — v1.4.1 fix evidence and
-  remaining testing.
-- [README.id.md](README.id.md) — this document in Bahasa Indonesia.
+## Limitations
+
+- Real Telegram has not been tested end-to-end on a physical phone. The code paths are covered by tests and mocks. That is not the same as a live bot on hardware.
+- Obscura on Android has not been proven on a device. The integration and build pipeline exist. The Android binary has not passed contract tests on hardware. Browsing may fall back to Chromium or fetch, and `neko doctor` says which.
+- Background work is best-effort. Android decides.
+- Approval is not OS sandboxing.
+- Vision, transcription, TTS, embeddings, and tool calling work only if your provider and model support them.
+
+v1.4.1 went through reproduction tests, independent review, mock-provider PTY smoke tests, GitHub Actions, and release checksum verification. Evidence: [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md), [CHANGELOG.md](CHANGELOG.md).
+
+## Architecture
+
+```text
+CLI/TUI ───────┐
+Telegram ──────┼──> Agent loop ──> Custom provider (your endpoint)
+Cron/heartbeat ┘        │
+                        ├── Tools, browser, MCP, LSP, subagent
+                        ├── Memory, skills, learning, eval
+                        └── SQLite state, intent log, scheduler
+
+Gateway ──> Telegram polling, heartbeat, cron, optional dashboard
+Doctor ───> Configuration, provider, storage, browser, Android
+```
+
+Modules in `src/`: `agent.rs` loop, approval, interrupt, subagents. `provider.rs` protocols and probing. `tools.rs` tool definitions and permission policy. `ui.rs` and `setup.rs` TUI and setup. `telegram.rs` and `scheduler.rs` gateway, cron, heartbeat. `memory.rs`, `skills.rs`, `learning.rs`. `browser.rs` and `mcp.rs` CDP browser, MCP, LSP. `store.rs` SQLite. `backup.rs`, `doctor.rs`, `dashboard.rs`, `log.rs`.
+
+## Docs
+
+- [docs/CLI.md](docs/CLI.md): commands, slash commands, non-interactive setup, doctor, backup, restore, update, exit codes.
+- [docs/CONFIG.md](docs/CONFIG.md): provider, tools, browser, Telegram, gateway, memory, learning, dashboard, update, logging, MCP, LSP, multi-agent.
+- [docs/LOGGING.md](docs/LOGGING.md): log format, rotation, redaction.
+- [CHANGELOG.md](CHANGELOG.md)
+- [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md)
+- [README.id.md](README.id.md): this document in Bahasa Indonesia.
 
 ## Build from source
 
@@ -467,21 +225,10 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-The host binary is at `target/release/neko`.
+Host binary: `target/release/neko`. Android releases target `aarch64-linux-android` API 24, NDK r28, 16 KB page alignment. The workflow in [`.github/workflows/build.yml`](.github/workflows/build.yml) runs x86_64 build and tests, the ARM64 cross-build, checksum, a simple SBOM, and GitHub Releases for `v*` tags.
 
-Android releases target `aarch64-linux-android` API 24 with Android NDK r28
-and 16 KB page alignment. The exact configuration is in
-[`.github/workflows/build.yml`](.github/workflows/build.yml). The same
-workflow runs x86_64 build/tests, ARM64 cross-build, checksum, a simple
-SBOM, and GitHub Releases for `v*` tags.
-
-The separate Obscura Android pipeline is available through
-`scripts/build-obscura-android.sh` and `scripts/spike-obscura.sh`. Both are
-sidecar evidence gates, not proof that Obscura Android has passed on a
-device.
+`scripts/build-obscura-android.sh` and `scripts/spike-obscura.sh` are the Obscura Android pipeline. They are evidence gates, not proof Obscura runs on a phone.
 
 ## License
 
-Package metadata in `Cargo.toml` declares the **MIT** license. The
-repository does not yet contain a `LICENSE` file with the full license
-text, so treat the exact terms as not yet fully documented here.
+`Cargo.toml` declares MIT. There is no `LICENSE` file in the repository yet, so the full terms are not documented here.
