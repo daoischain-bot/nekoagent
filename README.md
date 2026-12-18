@@ -110,15 +110,11 @@ Order: internal fetch for static pages, Obscura for JavaScript pages, headless C
 
 Sessions are per owner. The browser closes when idle. Profiles are ephemeral by default. Screenshots can only be written inside the workspace. CAPTCHA, 2FA, payment, and sensitive logins hand off to you, and only you can resume with `/browser resume`. Snapshots do not contain password values.
 
-Obscura on Android is not proven yet. See Limitations.
-
 ## Telegram and gateway
 
 Long polling with a persistent inbox, allowlist, group policy, streaming status, approvals, and chat commands (`/model`, `/session`, `/over`, `/learn`, `/stop`). `/over` on Telegram applies per authorized user.
 
 Gateway modes: Reliable, Battery saver, Mixed. Mixed is the default. Heartbeat and cron account for battery, quiet hours, scheduler leases, the offline queue, and Android process limits. A flock keeps the gateway from running twice. The optional dashboard binds to loopback only and requires auth with CSRF protection.
-
-Telegram on a real phone is not proven yet. See Limitations.
 
 ## Commands
 
@@ -185,8 +181,7 @@ Doze, process killing, and the phantom process killer can delay heartbeat and cr
 
 - Real Telegram has not been tested end-to-end on a physical phone. The code paths are covered by tests and mocks. That is not the same as a live bot on hardware.
 - Obscura on Android has not been proven on a device. The integration and build pipeline exist. The Android binary has not passed contract tests on hardware. Browsing may fall back to Chromium or fetch, and `neko doctor` says which.
-- Background work is best-effort. Android decides.
-- Approval is not OS sandboxing.
+- Background work can be delayed or stopped by Android. Gateway modes do not change that.
 - Vision, transcription, TTS, embeddings, and tool calling work only if your provider and model support them.
 
 v1.4.1 went through reproduction tests, independent review, mock-provider PTY smoke tests, GitHub Actions, and release checksum verification. Evidence: [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md), [CHANGELOG.md](CHANGELOG.md).
@@ -225,9 +220,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Host binary: `target/release/neko`. Android releases target `aarch64-linux-android` API 24, NDK r28, 16 KB page alignment. The workflow in [`.github/workflows/build.yml`](.github/workflows/build.yml) runs x86_64 build and tests, the ARM64 cross-build, checksum, a simple SBOM, and GitHub Releases for `v*` tags.
+Host binary: `target/release/neko`. Android releases target `aarch64-linux-android` API 24, NDK r28, 16 KB page alignment. The workflow in [`.github/workflows/build.yml`](.github/workflows/build.yml) runs x86_64 build and tests, the ARM64 cross-build, checksum, a crate list generated from `Cargo.lock` (`dist/sbom.json`), and GitHub Releases for `v*` tags.
 
-`scripts/build-obscura-android.sh` and `scripts/spike-obscura.sh` are the Obscura Android pipeline. They are evidence gates, not proof Obscura runs on a phone.
+`scripts/build-obscura-android.sh` builds Obscura for Android. `scripts/spike-obscura.sh` runs the contract checks on a device. Neither has passed on hardware yet.
 
 ## License
 
