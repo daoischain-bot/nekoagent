@@ -62,6 +62,35 @@ fn freeze_key(server: &str) -> String {
 fn hash_key(server: &str) -> String {
     format!("mcp_hash:{}", server)
 }
+/// Approval sesudah discover = persis allowed_tools config sekarang.
+/// Tool yang dicabut dari config ikut tercabut di DB (revocation),
+/// approval lama tidak hidup sendiri.
+pub fn approved_after_discover(_was_approved: bool, in_allowed_tools: bool) -> i64 {
+    if in_allowed_tools {
+        1
+    } else {
+        0
+    }
+}
+/// Discover TIDAK mencairkan freeze sendiri, walau hash kembali cocok:
+/// unfreeze butuh tindakan manusia eksplisit sesudah meninjau definisi.
+pub fn discover_clears_freeze(_db: &Db, _server: &str, _hash: &str) -> bool {
+    false
+}
+pub fn unfreeze(db: &Db, server: &str) -> Result<(), String> {
+    store::meta_set(db, &freeze_key(server), "");
+    // Hash dikenal direset agar discover berikutnya mem-pin definisi
+    // yang sudah ditinjau manusia, bukan definisi lama.
+    store::meta_set(db, &hash_key(server), "");
+    LogRecord::new(
+        "warn",
+        "mcp",
+        "MCP_UNFROZEN",
+        format!("server MCP '{}' dicairkan manual oleh manusia", server),
+    )
+    .emit();
+    Ok(())
+}
 pub fn is_frozen(db: &Db, server: &str) -> bool {
     store::meta_get(db, &freeze_key(server))
         .map(|v| !v.is_empty())
@@ -612,15 +641,14 @@ pub fn discover(
             if name.is_empty() {
                 continue;
             }
-            let approved = if server.allowed_tools.iter().any(|a| a == name || a == "*") {
-                1
-            } else {
-                0
-            };
+            let approved = approved_after_discover(
+                false,
+                server.allowed_tools.iter().any(|a| a == name || a == "*"),
+            );
             if let Err(e) = conn.execute(
                 "INSERT INTO mcp_tools(server,tool,definition,hash,approved) VALUES(?1,?2,?3,?4,?5)
                  ON CONFLICT(server,tool) DO UPDATE SET definition=?3, hash=?4,
-                   approved=CASE WHEN ?5=1 THEN 1 ELSE mcp_tools.approved END",
+                   approved=?5",
                 rusqlite::params![server_name, name, t.to_string(), tool_def_hash(t), approved],
             ) {
                 LogRecord::new(
@@ -635,7 +663,8 @@ pub fn discover(
         }
     }
     store::meta_set(db, &hash_key(server_name), &hash);
-    store::meta_set(db, &freeze_key(server_name), "");
+    // Freeze hanya cair lewat unfreeze manual (neko mcp unfreeze).
+    let frozen = is_frozen(db, server_name) && !discover_clears_freeze(db, server_name, &hash);
     log_mcp(
         "info",
         "MCP_DISCOVERED",
@@ -647,7 +676,7 @@ pub fn discover(
         ),
     );
     Ok(json!({
-        "server": server_name, "frozen": false, "hash": hash,
+        "server": server_name, "frozen": frozen, "hash": hash,
         "tools": tools.iter().map(|t| json!({
             "name": t.get("name"), "description": t.get("description"),
             "approved": server.allowed_tools.iter().any(|a|
@@ -725,7 +754,8 @@ pub fn call_tool(
             );
         }
     }
-    let allowed = approved == 1 || srv.allowed_tools.iter().any(|a| a == tool || a == "*");
+    let _ = approved;
+    let allowed = srv.allowed_tools.iter().any(|a| a == tool || a == "*");
     if !allowed {
         log_mcp(
             "error",

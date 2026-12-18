@@ -342,6 +342,14 @@ pub fn backup(
         }
     }
     entries.push(("state.sqlite".into(), db_bytes));
+    for name in ["SOUL.md", "USER.md", "MEMORY.md"] {
+        if let Ok(b) = std::fs::read(paths.home.join(name)) {
+            entries.push((name.into(), b));
+        }
+    }
+    if let Ok(b) = std::fs::read(paths.home.join("prompts").join("learned.md")) {
+        entries.push(("prompts/learned.md".into(), b));
+    }
     if include_secrets {
         // hanya nama yang ada di secrets.toml; nilai lewat Secrets::get
         let mut text = String::new();
@@ -445,6 +453,7 @@ pub fn backup(
         "size": final_bytes.len(),
         "sha256": util::sha256_hex(&final_bytes),
         "manifest": manifest,
+        "files": entries.iter().map(|(name, data)| json!({"path": name, "size": data.len()})).collect::<Vec<_>>(),
     }))
 }
 
@@ -469,10 +478,18 @@ fn safe_rel_path(name: &str) -> Option<PathBuf> {
 /// arsip hasil backup tidak pernah berisi logs/, updates/, browser-profiles/,
 /// atau file lepas lain di home.
 fn restore_dest_allowed(name: &str) -> bool {
-    matches!(name, "config.toml" | "state.sqlite" | "secrets.toml")
-        || ["memory/", "skills/", "recipes/", "artifacts/"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix) && name.len() > prefix.len())
+    matches!(
+        name,
+        "config.toml"
+            | "state.sqlite"
+            | "secrets.toml"
+            | "SOUL.md"
+            | "USER.md"
+            | "MEMORY.md"
+            | "prompts/learned.md"
+    ) || ["memory/", "skills/", "recipes/", "artifacts/"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix) && name.len() > prefix.len())
 }
 
 /// Validasi ketat arsip vs manifest SEBELUM apa pun ditulis (termasuk
@@ -746,79 +763,99 @@ pub fn restore(
     })?;
 
     paths.ensure_all(cfg);
+    // --- staging: semua file ditulis + DB divalidasi/dinetralkan di
+    // staging dulu. Gagal di tahap ini = keadaan asli tidak tersentuh.
+    let staging = paths
+        .home
+        .join(format!(".restore-staging-{}", util::random_hex(6)));
+    let staged_root = staging.join("files");
+    let rollback_root = staging.join("rollback");
+    let cleanup = |staging: &Path| {
+        let _ = std::fs::remove_dir_all(staging);
+    };
     let mut written: Vec<String> = vec![];
     let mut secrets_pending: Option<String> = None;
-    // Kunci DB selama file state.sqlite diganti agar tidak ada penulis lain.
-    let _db_guard = db.lock().unwrap();
     for (name, data) in &files {
         if name == "manifest.json" {
             continue;
         }
-        let rel = match safe_rel_path(name) {
-            Some(r) => r,
-            None => {
-                return Err(err_log(
-                    "RESTORE_UNSAFE_PATH",
-                    format!("path arsip tidak aman: {}", name),
-                    "restore dibatalkan",
-                ))
-            }
+        let rel = safe_rel_path(name).unwrap();
+        let dest = if name == "secrets.toml" {
+            staged_root.join("secrets.restored.toml")
+        } else {
+            staged_root.join(&rel)
         };
-        if name == "secrets.toml" {
-            // Secret lama tidak dihidupkan diam-diam: simpan terpisah untuk
-            // diperiksa pengguna sebelum mengganti secrets.toml aktif.
-            let pending = paths.home.join("secrets.restored.toml");
-            util::atomic_write(&pending, data).map_err(|e| {
-                err_log(
-                    "RESTORE_SECRETS_WRITE_FAILED",
-                    "gagal menulis secrets.restored.toml",
-                    e.to_string(),
-                )
-            })?;
-            util::set_mode(&pending, 0o600);
-            secrets_pending = Some(pending.to_string_lossy().to_string());
-            continue;
-        }
-        let dest = paths.home.join(&rel);
         if let Some(parent) = dest.parent() {
             let _ = util::ensure_dir(parent);
         }
-        util::atomic_write(&dest, data).map_err(|e| {
-            err_log(
+        if let Err(e) = util::atomic_write(&dest, data) {
+            cleanup(&staging);
+            return Err(err_log(
                 "RESTORE_WRITE_FAILED",
-                format!("gagal menulis {}", name),
+                format!("gagal menulis staging {}", name),
                 e.to_string(),
-            )
-        })?;
-        if name == "config.toml" {
-            util::set_mode(&dest, 0o600);
+            ));
         }
         written.push(name.clone());
     }
-    drop(_db_guard);
-
-    // Netralkan keadaan berbahaya dari masa lalu: approval/antrean/intent
-    // lama tidak boleh hidup lagi diam-diam setelah restore.
+    // Netralkan + integrity di DB staging SEBELUM swap.
     let mut neutralized = json!({});
-    if let Ok(conn) = rusqlite::Connection::open(paths.db()) {
-        let now = util::now_ms();
-        let mut run = |sql: &str, key: &str| {
-            // semua query memakai ?1 (now) agar jumlah parameter selalu cocok
-            match conn.execute(sql, rusqlite::params![now]) {
-                Ok(n) => neutralized[key] = json!(n),
-                Err(e) => LogRecord::new(
-                    "warn",
-                    "backup",
-                    "RESTORE_NEUTRALIZE_FAILED",
-                    format!("gagal menetralkan {}", key),
-                )
-                .cause(e.to_string())
-                .emit(),
+    {
+        let staged_db = staged_root.join("state.sqlite");
+        let conn = match rusqlite::Connection::open(&staged_db) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup(&staging);
+                return Err(err_log(
+                    "RESTORE_INTEGRITY_FAILED",
+                    "DB arsip tidak bisa dibuka; restore dibatalkan, keadaan asli utuh",
+                    e.to_string(),
+                ));
             }
+        };
+        match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+            Ok(ref v) if v == "ok" => {}
+            Ok(v) => {
+                cleanup(&staging);
+                return Err(err_log(
+                    "RESTORE_INTEGRITY_FAILED",
+                    "DB arsip tidak lulus integrity_check; restore dibatalkan, keadaan asli utuh",
+                    v,
+                ));
+            }
+            Err(e) => {
+                cleanup(&staging);
+                return Err(err_log(
+                    "RESTORE_INTEGRITY_FAILED",
+                    "integrity_check DB arsip gagal; restore dibatalkan",
+                    e.to_string(),
+                ));
+            }
+        }
+        let now = util::now_ms();
+        let mut run = |sql: &str, key: &str| match conn.execute(sql, rusqlite::params![now]) {
+            Ok(n) => neutralized[key] = json!(n),
+            Err(e) => LogRecord::new(
+                "warn",
+                "backup",
+                "RESTORE_NEUTRALIZE_FAILED",
+                format!("gagal menetralkan {}", key),
+            )
+            .cause(e.to_string())
+            .emit(),
         };
         run(
             "UPDATE approvals SET status='expired' WHERE status='pending' AND ?1 IS NOT NULL",
             "approvals_expired",
+        );
+        // Izin selamanya dari masa lalu TIDAK hidup lagi sesudah restore.
+        run(
+            "DELETE FROM meta WHERE k LIKE 'approval_always:%' AND ?1 IS NOT NULL",
+            "always_approvals_deleted",
+        );
+        run(
+            "DELETE FROM meta WHERE k LIKE 'approval_always_label:%' AND ?1 IS NOT NULL",
+            "always_labels_deleted",
         );
         run(
             "UPDATE queue SET status='paused_restore' WHERE status='pending' AND ?1 IS NOT NULL",
@@ -827,27 +864,91 @@ pub fn restore(
         run("UPDATE intents SET status='needs_reconciliation', updated_ms=?1 WHERE status='running'", "intents_unknown");
         run("UPDATE telegram_inbox SET status='skipped_restore', processed_ms=?1 WHERE status='pending'", "telegram_inbox_skipped");
         run("UPDATE tasks SET status='paused', updated_ms=?1 WHERE status IN ('running','executing_tools','calling_model')", "tasks_paused");
-        // Cron dari masa lalu tidak boleh langsung jalan setelah restore:
-        // pause semuanya, user mengaktifkan lagi secara sadar.
         run("UPDATE cron_jobs SET enabled=0, status='paused_restore' WHERE enabled=1 AND ?1 IS NOT NULL", "cron_paused");
-        match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
-            Ok(ref s) if s == "ok" => {}
-            Ok(s) => {
-                return Err(err_log(
-                    "RESTORE_INTEGRITY_FAILED",
-                    "DB hasil restore tidak lulus integrity_check; snapshot pra-restore tersedia",
-                    s,
-                ))
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    // WAL/SHM staging tidak ikut swap.
+    let _ = std::fs::remove_file(staged_root.join("state.sqlite-wal"));
+    let _ = std::fs::remove_file(staged_root.join("state.sqlite-shm"));
+    // --- swap dengan rollback: file lama dipindah ke rollback/, file
+    // staging dipindah ke tujuan. Gagal di tengah = pulihkan semua.
+    let _db_guard = db.lock().unwrap();
+    // WAL/SHM DB lama dibuang agar tidak replay menimpa DB hasil restore.
+    let _ = std::fs::remove_file(paths.home.join("state.sqlite-wal"));
+    let _ = std::fs::remove_file(paths.home.join("state.sqlite-shm"));
+    let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+    let mut swap_err: Option<String> = None;
+    for name in &written {
+        let (src, dest) = if name == "secrets.toml" {
+            (
+                staged_root.join("secrets.restored.toml"),
+                paths.home.join("secrets.restored.toml"),
+            )
+        } else {
+            let rel = safe_rel_path(name).unwrap();
+            (staged_root.join(&rel), paths.home.join(&rel))
+        };
+        if let Some(parent) = dest.parent() {
+            let _ = util::ensure_dir(parent);
+        }
+        let backup_path = if dest.exists() {
+            let bp = rollback_root.join(
+                safe_rel_path(name).unwrap_or_else(|| PathBuf::from("secrets.restored.toml")),
+            );
+            if let Some(parent) = bp.parent() {
+                let _ = util::ensure_dir(parent);
+            }
+            match std::fs::rename(&dest, &bp).or_else(|_| std::fs::copy(&dest, &bp).map(|_| ())) {
+                Ok(()) => Some(bp),
+                Err(e) => {
+                    swap_err = Some(format!("gagal mencadangkan {}: {}", name, e));
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+        match std::fs::rename(&src, &dest).or_else(|_| std::fs::copy(&src, &dest).map(|_| ())) {
+            Ok(()) => {
+                if name == "config.toml" || name == "secrets.toml" {
+                    util::set_mode(&dest, 0o600);
+                }
+                if name == "secrets.toml" {
+                    secrets_pending = Some(dest.to_string_lossy().to_string());
+                }
+                swapped.push((dest, backup_path));
             }
             Err(e) => {
-                return Err(err_log(
-                    "RESTORE_INTEGRITY_FAILED",
-                    "integrity_check hasil restore gagal",
-                    e.to_string(),
-                ))
+                // kembalikan file ini bila sempat dicadangkan
+                if let Some(bp) = &backup_path {
+                    let _ = std::fs::rename(bp, &dest);
+                }
+                swap_err = Some(format!("gagal swap {}: {}", name, e));
+                break;
             }
         }
     }
+    if let Some(e) = swap_err {
+        for (dest, backup_path) in swapped.iter().rev() {
+            let _ = std::fs::remove_file(dest);
+            if let Some(bp) = backup_path {
+                let _ = std::fs::rename(bp, dest).or_else(|_| std::fs::copy(bp, dest).map(|_| ()));
+            }
+        }
+        let _ = std::fs::remove_file(paths.home.join("state.sqlite-wal"));
+        let _ = std::fs::remove_file(paths.home.join("state.sqlite-shm"));
+        drop(_db_guard);
+        cleanup(&staging);
+        return Err(err_log(
+            "RESTORE_SWAP_FAILED",
+            "swap restore gagal; keadaan asli dipulihkan (rollback)",
+            e,
+        ));
+    }
+    let _ = std::fs::remove_file(paths.home.join("state.sqlite-wal"));
+    let _ = std::fs::remove_file(paths.home.join("state.sqlite-shm"));
+    drop(_db_guard);
+    cleanup(&staging);
     // Config/secrets di memori pemanggil sengaja tidak diganti diam-diam;
     // restart_required=true agar proses memuat ulang dari disk.
     LogRecord::new(

@@ -7,7 +7,7 @@ Semua error dicatat terstruktur — lihat [LOGGING.md](LOGGING.md).
 
 | Perintah | Fungsi |
 |---|---|
-| `neko` / `neko chat [pesan]` | Chat interaktif streaming; pertama kali membuka setup. Slash: `/new /model /status /stop /retry /logs /doctor /settings /skills /memory /cron /exit`. |
+| `neko` / `neko chat [pesan]` | Chat interaktif streaming; pertama kali membuka setup. Slash: `/new /session [awalan-id] /over [off] /learn /browser resume /model /status /stop /retry /logs /doctor /settings /skills /memory /cron /permissions /exit`. Chat TTY masuk TUI full-screen alternate screen dengan statusline Header D; `/over` tanpa minta izin selama aktif (sesi saja), frasa "pelajari itu" dan sejenisnya mengantre refleksi tugas terakhir. |
 | `neko run "perintah" [--json] [--yes]` | Satu tugas headless; stdin pipe juga bisa. |
 | `neko setup` | 2 langkah: provider lalu Telegram. Provider fetch daftar model, pilih dengan pencarian ketik; sisanya default otomatis. |
 | `neko config [show|path]` | Lihat konfigurasi aktif / path config. |
@@ -19,9 +19,9 @@ Semua error dicatat terstruktur — lihat [LOGGING.md](LOGGING.md).
 | `neko logs [--errors] [--follow] [--component X] [--task ID] [--session ID] [--limit N]` | Baca log terstruktur terfilter. |
 | `neko sessions` / `neko tasks` | Daftar sesi (session tree) dan tugas. |
 | `neko cron list|add|remove` | Jadwal cron/reminder. |
-| `neko skills list|show|test` | Skill terpasang, isi, dan tes. |
-| `neko memory search|show` | Pencarian memori FTS/semantik dan isi memori. |
-| `neko mcp list|add|test` | MCP server terpin hash dan tes koneksi. |
+| `neko skills list|show|test|approve <nama>` | Skill terpasang, isi, tes. Skill baru masuk review; aktif hanya sesudah `approve` manusia. |
+| `neko memory search|show|forget <kata> [--yes]` | Pencarian memori dan isi memori. Forget kosong ditolak; hapus massal butuh `--yes`. |
+| `neko mcp list|add|test|unfreeze <server>` | MCP server terpin hash dan tes koneksi. Freeze hanya cair lewat `unfreeze` manual sesudah definisi ditinjau. |
 | `neko browser status|doctor` | Status browser Obscura utama / Chromium kedua. |
 | `neko eval [suite]` | Jalankan eval regresi/safety/held-out. |
 | `neko backup [--out path] [--include-secrets] [--passphrase PASSPHRASE]` | Backup tar.gz (+manifest hash). Secret hanya ikut bila diminta eksplisit. |

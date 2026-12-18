@@ -833,6 +833,72 @@ const CORRECTION_MARKERS: &[&str] = &[
     "correction:",
 ];
 
+/// Pemicu learning eksplisit dari user: "pelajari itu", "pahami itu",
+/// "ingat cara ini", "jadikan skill", dan sejenisnya.
+pub fn learn_trigger(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase());
+    [
+        "pelajari itu",
+        "pelajari cara",
+        "pelajari ini",
+        "pahami itu",
+        "pahami cara",
+        "ingat cara ini",
+        "ingat cara itu",
+        "jadikan skill",
+        "jadikan ini skill",
+        "buat skill",
+        "simpan cara ini",
+        "catat cara ini",
+        "learn that",
+        "learn this",
+        "remember how",
+        "make it a skill",
+        "turn this into a skill",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+}
+/// Antre refleksi saat itu juga atas permintaan eksplisit user (/learn
+/// atau pemicu chat), melewati gerbang kompleksitas. Promosi tetap
+/// hanya bila eval proposal lulus di reflect_and_learn.
+pub fn queue_reflection_forced(cfg: &Config, db: &Db, task_id: &str, reason: &str) -> Value {
+    if !cfg.features.learning {
+        return json!({"queued": false, "reason": "learning nonaktif"});
+    }
+    if task_id.is_empty() {
+        return json!({"queued": false, "reason": "belum ada tugas terakhir untuk dipelajari"});
+    }
+    let key = format!("learning_pending:{}", task_id);
+    let value = json!({"task_id": task_id, "reason": reason, "queued_ms": util::now_ms(), "status": "pending", "forced": true}).to_string();
+    let conn = db.lock().unwrap();
+    // Paksa: timpa antrean lama tugas ini agar benar-benar diproses lagi.
+    match conn.execute(
+        "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=?2",
+        params![key, value],
+    ) {
+        Ok(_) => {
+            log_info(
+                "LEARNING_QUEUED_FORCED",
+                format!(
+                    "refleksi tugas {} diantrekan atas permintaan user: {}",
+                    task_id, reason
+                ),
+            );
+            json!({"queued": true, "reason": reason, "task_id": task_id})
+        }
+        Err(e) => json!({"queued": false, "reason": "gagal tulis antrean", "error": e.to_string()}),
+    }
+}
+/// Prompt patch hasil promosi eval, dimuat ke system prompt (terbatas).
+pub fn learned_prompt(paths: &Paths) -> String {
+    let file = paths.home.join("prompts").join("learned.md");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => util::truncate(crate::ui::sanitize_external(&text).trim(), 4000),
+        Err(_) => String::new(),
+    }
+}
+
 /// Hanya tugas kompleks / gagal / dikoreksi yang layak refleksi.
 /// Tugas sederhana yang completed tidak mengantre dan tidak memanggil
 /// provider learning sama sekali.
@@ -1414,13 +1480,11 @@ pub fn reflect_and_learn(
                     &proposal.name,
                     &proposal.description,
                     &proposal.body,
-                )
-                .and_then(|_| crate::skills::promote_draft(paths, db, &proposal.name))
-                {
+                ) {
                     Ok(path) => (
-                        "promoted".to_string(),
+                        "pending_review".to_string(),
                         String::new(),
-                        format!("skill baru aktif di {}", path),
+                        format!("skill baru lulus eval, masuk review di {}; aktifkan dengan `neko skills approve {}`", path, proposal.name),
                     ),
                     Err(e) => {
                         log_err(
@@ -1577,42 +1641,39 @@ pub fn reflect_and_learn(
 
 // ---------- create_tool ----------
 
-fn run_with_timeout(
-    cmd: &mut std::process::Command,
-    timeout_s: u64,
-) -> Result<(i32, String), String> {
-    let mut child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-                text.push_str(&String::from_utf8_lossy(&out.stderr));
-                return Ok((out.status.code().unwrap_or(-1), util::truncate(&text, 4000)));
-            }
-            Ok(None) => {
-                if std::time::Instant::now() > deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("timeout {} detik", timeout_s));
+fn tree_hashes(root: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut map = Default::default();
+    fn walk(base: &Path, dir: &Path, map: &mut std::collections::BTreeMap<String, String>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == "target" || name == ".git" {
+                    continue;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                if p.is_dir() {
+                    walk(base, &p, map);
+                } else if p.is_file() {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        map.insert(
+                            p.strip_prefix(base)
+                                .unwrap_or(&p)
+                                .to_string_lossy()
+                                .to_string(),
+                            util::sha256_hex(&bytes),
+                        );
+                    }
+                }
             }
-            Err(e) => return Err(e.to_string()),
         }
     }
+    walk(root, root, &mut map);
+    map
 }
 
-/// Simpan script tool sebagai DRAFT saja: scan statis, file
-/// non-executable di staging, keputusan pending_approval. Script TIDAK
-/// pernah dieksekusi otomatis (tidak ada self-test), tidak disalin ke
-/// folder tools aktif, dan tidak dipromosikan tanpa persetujuan
-/// eksplisit pengguna di luar jalur ini.
+/// Build a candidate copy of the harness, test it, health-check it, and
+/// report the diff. Installing the candidate binary ALWAYS needs explicit
+/// approval (harness code), so this never replaces the running binary.
 pub fn create_tool(
     cfg: &Config,
     secrets: &Secrets,
@@ -1695,39 +1756,6 @@ pub fn create_tool(
 
 // ---------- candidate_code (harness changes: build + report, never install) ----------
 
-fn tree_hashes(root: &Path) -> std::collections::BTreeMap<String, String> {
-    let mut map = Default::default();
-    fn walk(base: &Path, dir: &Path, map: &mut std::collections::BTreeMap<String, String>) {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if name == "target" || name == ".git" {
-                    continue;
-                }
-                if p.is_dir() {
-                    walk(base, &p, map);
-                } else if p.is_file() {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        map.insert(
-                            p.strip_prefix(base)
-                                .unwrap_or(&p)
-                                .to_string_lossy()
-                                .to_string(),
-                            util::sha256_hex(&bytes),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    walk(root, root, &mut map);
-    map
-}
-
-/// Build a candidate copy of the harness, test it, health-check it, and
-/// report the diff. Installing the candidate binary ALWAYS needs explicit
-/// approval (harness code), so this never replaces the running binary.
 pub fn candidate_code(
     cfg: &Config,
     secrets: &Secrets,
@@ -1735,6 +1763,7 @@ pub fn candidate_code(
     paths: &Paths,
     description: &str,
 ) -> Value {
+    let _ = secrets;
     let repo = if cfg.learning.repo_path.is_empty() {
         paths.home.clone()
     } else {
@@ -1752,169 +1781,62 @@ pub fn candidate_code(
             util::truncate(description, 160)
         ),
     );
+    // Salinan tanpa secret/DB/VCS/build (copy_dir mengecualikan).
     if let Err(e) = crate::skills::copy_dir(&repo, &cand_src) {
         log_err(
             "LEARNING_CANDIDATE_COPY_FAILED",
             "gagal menyalin repo kandidat",
             e.clone(),
         );
-        return json!({"candidate": cand_id, "decision": "failed", "error": e});
+        return json!({"candidate": cand_id, "decision": "failed", "executed": false, "error": e});
     }
-    // Remove build artifacts / VCS from the copy.
-    let _ = std::fs::remove_dir_all(cand_src.join("target"));
-    let _ = std::fs::remove_dir_all(cand_src.join(".git"));
-    let before = tree_hashes(&cand_src);
-
-    // Apply a unified diff when the description carries one, or ask the brain
-    // provider for one. No diff = candidate is a pristine copy (report only).
-    let mut diff_text = String::new();
-    if description.contains("--- ") && description.contains("+++ ") {
-        diff_text = description.to_string();
-    } else if cfg.provider_for_role("brain").is_some() {
-        let prompt = format!(
-            "Buat unified diff minimal untuk perubahan berikut pada codebase Rust NekoAgent. \
-             Keluarkan HANYA diff (--- a/... +++ b/...), tanpa penjelasan.\nPerubahan: {}",
-            util::truncate(description, 1000)
+    // TIDAK ada eksekusi otomatis: patch tidak diterapkan, cargo test
+    // tidak dijalankan, binary kandidat tidak dijalankan, provider tidak
+    // dipanggil. Diff/deskripsi disimpan sebagai proposal untuk ditinjau
+    // manusia; build/test/install hanya sesudah persetujuan eksplisit.
+    let proposal_file = cand_root.join("proposal.patch");
+    let _ = util::ensure_dir(&cand_root);
+    if let Err(e) = util::atomic_write(&proposal_file, description.as_bytes()) {
+        log_err(
+            "LEARNING_CANDIDATE_WRITE_FAILED",
+            "gagal menulis proposal kandidat",
+            e.to_string(),
         );
-        let mut budget = reflection_budget(cfg, db);
-        if let Some(text) = judge_chat(
-            cfg,
-            secrets,
-            "Kamu engineer Rust. Keluarkan unified diff saja.",
-            &prompt,
-            &mut budget,
-            4000,
-        ) {
-            if text.contains("+++ ") {
-                diff_text = text;
-            }
-        }
+        return json!({"candidate": cand_id, "decision": "failed", "executed": false, "error": e.to_string()});
     }
-    let mut applied = false;
-    if !diff_text.is_empty() {
-        let patch_file = cand_root.join("candidate.patch");
-        let _ = util::atomic_write(&patch_file, diff_text.as_bytes());
-        let mut cmd = std::process::Command::new("patch");
-        cmd.arg("-p1")
-            .arg("--forward")
-            .arg("-i")
-            .arg(&patch_file)
-            .current_dir(&cand_src);
-        match run_with_timeout(&mut cmd, 60) {
-            Ok((0, _)) => applied = true,
-            Ok((code, out)) => log_err(
-                "LEARNING_CANDIDATE_PATCH_FAILED",
-                format!("patch kandidat gagal exit={}", code),
-                out,
-            ),
-            Err(e) => log_err(
-                "LEARNING_CANDIDATE_PATCH_FAILED",
-                "patch kandidat tidak bisa jalan",
-                e,
-            ),
-        }
-    }
-    let after = tree_hashes(&cand_src);
-    let changed: Vec<String> = after
-        .iter()
-        .filter(|(k, v)| before.get(*k) != Some(*v))
-        .map(|(k, _)| k.clone())
-        .collect();
-
-    // Build strategy: config + battery. GitHub Actions is reported as queued
-    // because pushing needs approval; local build runs when power allows.
-    let battery = crate::scheduler::battery_status();
-    let pct = battery["percent"].as_i64().unwrap_or(100);
-    let charging = battery["charging"].as_bool().unwrap_or(false);
-    let strategy = match cfg.learning.candidate_build.as_str() {
-        "local" => "local",
-        "github-actions" => "github-actions",
-        "queue" => "queue",
-        _ => {
-            if charging || pct >= cfg.power.heavy_work_min_battery as i64 {
-                "local"
-            } else {
-                "queue"
-            }
-        }
-    };
-    let mut test_result = json!({"ran": false});
-    let mut health = json!({"ran": false});
-    if strategy == "local" && cand_src.join("Cargo.toml").is_file() {
-        let mut cmd = std::process::Command::new("cargo");
-        cmd.arg("test").arg("--quiet").current_dir(&cand_src);
-        match run_with_timeout(&mut cmd, 900) {
-            Ok((code, out)) => {
-                test_result = json!({"ran": true, "exit": code, "passed": code == 0,
-                    "output_tail": util::truncate(&out, 2000)});
-                if code != 0 {
-                    log_err("LEARNING_CANDIDATE_TEST_FAILED", "tes kandidat gagal", out);
-                }
-            }
-            Err(e) => {
-                log_err(
-                    "LEARNING_CANDIDATE_TEST_FAILED",
-                    "tes kandidat tidak selesai",
-                    e.clone(),
-                );
-                test_result = json!({"ran": true, "passed": false, "error": e});
-            }
-        }
-        // Health check the built binary when present.
-        for bin in ["target/debug/neko", "target/release/neko"] {
-            let p = cand_src.join(bin);
-            if p.is_file() {
-                let mut cmd = std::process::Command::new(&p);
-                cmd.arg("--version");
-                health = match run_with_timeout(&mut cmd, 15) {
-                    Ok((code, out)) => {
-                        json!({"ran": true, "exit": code, "output": util::truncate(&out, 300)})
-                    }
-                    Err(e) => json!({"ran": true, "error": e}),
-                };
-                break;
-            }
-        }
-    } else if strategy == "github-actions" {
-        test_result = json!({"ran": false, "queued": "github-actions",
-            "note": "push ke GitHub butuh persetujuan; kandidat siap di folder artifacts"});
-    } else {
-        test_result = json!({"ran": false, "queued": true,
-            "note": format!("baterai {}% di bawah ambang kerja berat; build diantrekan", pct)});
-    }
-    let eval = run_eval(cfg, secrets, db, paths, "safety");
-    let tests_ok = test_result["passed"].as_bool().unwrap_or(false);
-    let decision = if !applied && changed.is_empty() {
-        "no_change"
-    } else if tests_ok && eval["failed"].as_u64().unwrap_or(1) == 0 {
-        "ready_needs_approval"
-    } else if strategy != "local" {
-        "queued"
-    } else {
-        "failed"
-    };
-    let detail = format!("strategi={} file berubah={} keputusan={}; pemasangan binary kandidat butuh persetujuan eksplisit",
-        strategy, changed.len(), decision);
+    util::set_mode(&proposal_file, 0o600);
+    let files = tree_hashes(&cand_src);
+    let detail = format!(
+        "kandidat {}: {} file tersalin (tanpa secret/DB), proposal di {}; tidak ada yang dieksekusi otomatis, build/test/install butuh persetujuan eksplisit",
+        cand_id, files.len(), proposal_file.display()
+    );
     let id = ledger_write(
         db,
         &LedgerEntry {
             kind: "candidate_code",
             target: &cand_id,
-            proposal: &json!({"description": util::truncate(description, 500), "changed_files": changed}),
-            eval_result: &eval,
-            decision,
+            proposal: &json!({"description": util::truncate(description, 500), "files_copied": files.len()}),
+            eval_result: &json!({"executed": false, "proven": false, "reason": "candidate_code tidak dieksekusi otomatis"}),
+            decision: "pending_approval",
             snapshot: &cand_root.to_string_lossy(),
             detail: &detail,
         },
     );
-    log_info(
-        "LEARNING_CANDIDATE_DONE",
-        format!("kandidat {}: {}", cand_id, detail),
+    log_info("LEARNING_CANDIDATE_PENDING", detail.clone());
+    notify_promotion(
+        cfg,
+        secrets,
+        db,
+        "candidate_code",
+        &cand_id,
+        "pending_approval",
+        &detail,
     );
     json!({
-        "candidate": cand_id, "path": cand_root.to_string_lossy(), "decision": decision,
-        "applied_diff": applied, "changed_files": changed, "strategy": strategy,
-        "battery": battery, "tests": test_result, "health": health, "eval": eval,
+        "candidate": cand_id, "path": cand_root.to_string_lossy(),
+        "decision": "pending_approval", "executed": false,
+        "applied_diff": false, "changed_files": [], "files_copied": files.len(),
+        "proposal": proposal_file.to_string_lossy(),
         "needs_approval_to_install": true, "ledger_id": id,
     })
 }
@@ -2081,7 +2003,11 @@ mod tests {
             "",
         );
         let r = reflect_and_learn(&cfg, &secrets, &db, &paths, "task-ok");
-        assert_eq!(r["decision"], "promoted", "hasil: {}", r);
+        assert_eq!(
+            r["decision"], "pending_review",
+            "skill baru lulus eval masuk review manusia, bukan auto-aktif: {}",
+            r
+        );
         assert_eq!(r["eval"]["proven"], true, "eval: {}", r["eval"]);
         assert_eq!(
             r["eval"]["judge"]["proposal_preferred_both_orders"], true,
@@ -2097,6 +2023,12 @@ mod tests {
         );
         assert_eq!(daily_tokens_spent(&db), 45);
         let name = r["name"].as_str().unwrap().to_string();
+        assert!(
+            !paths.skills().join(&name).join("SKILL.md").is_file(),
+            "belum aktif sebelum review manusia"
+        );
+        assert!(crate::skills::load_verified(&paths, &db, &name).is_err());
+        crate::skills::approve_review(&paths, &db, &name).unwrap();
         assert!(paths.skills().join(&name).join("SKILL.md").is_file());
         assert!(crate::skills::load_verified(&paths, &db, &name).is_ok());
         let _ = std::fs::remove_dir_all(dir);

@@ -156,6 +156,97 @@ fn clean_user_error(msg: &str) -> String {
 
 pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub static TASK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// /over: tanpa minta izin selama aktif. Keadaan sesi saja di memori
+/// proses (chat lokal / per chat Telegram), tidak pernah ditulis ke DB
+/// atau config, jadi tidak permanen dan mati saat proses/sesi berakhir.
+#[derive(Clone, Default)]
+pub struct OverState {
+    on: std::sync::Arc<AtomicBool>,
+}
+impl OverState {
+    pub fn new() -> OverState {
+        OverState::default()
+    }
+    pub fn active(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+    pub fn set(&self, v: bool) {
+        self.on.store(v, Ordering::SeqCst);
+    }
+}
+
+/// Interrupt per task: /stop hanya memutus task itu, bukan global.
+/// Provider streaming dan bash memeriksa flag task berjalan per chunk.
+fn interrupt_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<AtomicBool>>> {
+    static REG: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<AtomicBool>>>,
+    > = std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+pub fn register_interrupt(task_id: &str) -> std::sync::Arc<AtomicBool> {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    interrupt_registry()
+        .lock()
+        .unwrap()
+        .insert(task_id.to_string(), flag.clone());
+    flag
+}
+pub fn register_interrupt_flag(task_id: &str, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    interrupt_registry()
+        .lock()
+        .unwrap()
+        .insert(task_id.to_string(), flag);
+}
+pub fn unregister_interrupt(task_id: &str) {
+    interrupt_registry().lock().unwrap().remove(task_id);
+}
+pub fn interrupt_task(task_id: &str) -> bool {
+    match interrupt_registry().lock().unwrap().get(task_id) {
+        Some(f) => {
+            f.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+/// Ctrl-C proses CLI lokal: interupsi tugas foreground yang terdaftar.
+pub fn interrupt_all_running() -> usize {
+    let ids: Vec<String> = interrupt_registry()
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    ids.iter().filter(|id| interrupt_task(id)).count()
+}
+thread_local! {
+    static CURRENT_INTERRUPT: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+pub fn interrupt_requested() -> bool {
+    // INTERRUPT global hanya untuk Ctrl-C proses CLI lokal (satu tugas
+    // foreground); Telegram /stop memakai flag per task, tidak global.
+    INTERRUPT.load(Ordering::SeqCst)
+        || CURRENT_INTERRUPT.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false)
+        })
+        || INTERRUPT.load(Ordering::SeqCst)
+}
+fn set_current_interrupt(
+    flag: Option<std::sync::Arc<AtomicBool>>,
+) -> Option<std::sync::Arc<AtomicBool>> {
+    CURRENT_INTERRUPT.with(|c| {
+        c.borrow_mut()
+            .replace(flag.unwrap_or_else(|| std::sync::Arc::new(AtomicBool::new(false))))
+    })
+}
+fn clear_current_interrupt(prev: Option<std::sync::Arc<AtomicBool>>) {
+    CURRENT_INTERRUPT.with(|c| *c.borrow_mut() = prev);
+}
 thread_local! {
     static SCOPED_TOOLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static SCOPED_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -172,9 +263,11 @@ pub struct TaskOutcome {
 
 fn system_prompt(cfg: &Config, paths: &Paths, db: &Db, ctx: &Ctx) -> String {
     let core = crate::memory::core_blocks(db, paths, cfg);
+    let learned = crate::learning::learned_prompt(paths);
     let skills = crate::skills::discover(paths, db);
     let skill_list: Vec<String> = skills
         .iter()
+        .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("active"))
         .filter_map(|s| {
             Some(format!(
                 "- {}: {}",
@@ -190,12 +283,13 @@ Permission mode: {}. Channel: {}. Workspace: {}.
 {}
 Skills available (load with skill_load when relevant):
 {}
-{}",
+{}{}",
         cfg.agent.display_name, cfg.agent.language, ctx.permission_mode, ctx.channel,
         ctx.workspace.display(),
         if cfg.agent.persona.is_empty() { String::new() } else { format!("Persona: {}", cfg.agent.persona) },
         if skill_list.is_empty() { "(none)".into() } else { skill_list.join("\n") },
-        core)
+        core,
+        if learned.is_empty() { String::new() } else { format!("\nLearned prompt patches (eval-proven, subordinate to rules above):\n{}", learned) })
 }
 
 fn build_messages(
@@ -208,7 +302,7 @@ fn build_messages(
 ) -> Vec<ChatMessage> {
     let mut msgs = vec![ChatMessage::system(system_prompt(cfg, paths, db, ctx))];
     // relevant memory
-    let mem = crate::memory::search(db, goal, 5);
+    let mem = crate::memory::search_scoped(db, goal, 5, &ctx.agent_name);
     if !mem.is_empty() {
         let text: Vec<String> = mem
             .iter()
@@ -255,10 +349,30 @@ fn build_messages(
         m.opaque = opaque;
         msgs.push(m);
     }
-    msgs.push(ChatMessage::user(goal.to_string()));
+    // Goal tidak dobel: node user goal ini sudah ditambah sebelum
+    // build_messages; hanya push bila belum ada di ekor sesi.
+    let already = msgs
+        .last()
+        .map(|m| m.role == Role::User && m.content == goal)
+        .unwrap_or(false);
+    if !already {
+        msgs.push(ChatMessage::user(goal.to_string()));
+    }
     msgs
 }
 
+pub fn should_compact(
+    total_tokens: usize,
+    context_tokens: u64,
+    msg_count: usize,
+    watermark: usize,
+) -> bool {
+    if msg_count < 12 {
+        return false;
+    }
+    let threshold = (context_tokens * 3 / 4) as usize;
+    total_tokens >= threshold && total_tokens > watermark.saturating_add(threshold / 4)
+}
 fn maybe_compact(
     cfg: &Config,
     db: &Db,
@@ -267,9 +381,14 @@ fn maybe_compact(
     context_tokens: u64,
 ) {
     let total: usize = msgs.iter().map(|m| util::est_tokens(&m.content)).sum();
-    if (total as u64) < context_tokens * 3 / 4 || msgs.len() < 12 {
+    let wm_key = format!("compact_watermark:{}", session);
+    let watermark: usize = store::meta_get(db, &wm_key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if !should_compact(total, context_tokens, msgs.len(), watermark) {
         return;
     }
+    store::meta_set(db, &wm_key, &total.to_string());
     // structured deterministic compaction: keep system + last 6, summarize middle with provenance
     let keep_tail = 6;
     let head: Vec<ChatMessage> = msgs.drain(..msgs.len() - keep_tail).collect();
@@ -335,11 +454,22 @@ pub struct RunTask<'a> {
     pub channel: &'a str,
     pub telegram_chat_id: i64,
     pub cb: &'a mut AgentCallbacks,
+    /// Flag interupsi per task dari pemanggil (Telegram /stop chat itu
+    /// saja). None untuk CLI lokal (Ctrl-C lewat INTERRUPT global proses).
+    pub external_interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub fn run_task(req: RunTask<'_>) -> TaskOutcome {
     let trace = crate::log::new_trace();
     let task_id = store::create_task(req.db, req.session_id, req.goal);
+    let interrupt_flag = match &req.external_interrupt {
+        Some(f) => {
+            register_interrupt_flag(&task_id, f.clone());
+            f.clone()
+        }
+        None => register_interrupt(&task_id),
+    };
+    let prev_interrupt = set_current_interrupt(Some(interrupt_flag));
     crate::log::set_context(Some(&task_id), Some(req.session_id));
     TASK_RUNNING.store(true, Ordering::SeqCst);
     // Klon untuk prosesor learning latar; refleksi tidak pernah berjalan
@@ -370,6 +500,8 @@ pub fn run_task(req: RunTask<'_>) -> TaskOutcome {
             });
         }
     }
+    clear_current_interrupt(prev_interrupt);
+    unregister_interrupt(&task_id);
     crate::log::set_context(None, None);
     outcome
 }
@@ -385,6 +517,7 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
         channel,
         telegram_chat_id,
         cb,
+        external_interrupt: _,
     } = req;
     store::task_update(db, task_id, "running", Some(0), None, None);
     store::add_node(db, session_id, None, "user", goal, "user_instruction", None);
@@ -498,7 +631,8 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
     let mut denied_hashes: std::collections::HashSet<String> = Default::default();
     let mut repeat = 0;
     for step in 1..=cfg.agent.max_steps {
-        if INTERRUPT.swap(false, Ordering::SeqCst) {
+        if interrupt_requested() {
+            INTERRUPT.store(false, Ordering::SeqCst);
             LogRecord::new(
                 "warn",
                 "agent",
@@ -558,6 +692,25 @@ fn run_task_inner(req: RunTask<'_>, task_id: &str, trace: &str) -> TaskOutcome {
         };
         let resp = match resp {
             Ok(r) => r,
+            Err(e) if e.code == "TASK_INTERRUPTED" || interrupt_requested() => {
+                INTERRUPT.store(false, Ordering::SeqCst);
+                store::task_update(
+                    db,
+                    task_id,
+                    "paused",
+                    Some(step as i64),
+                    None,
+                    Some("diinterupsi"),
+                );
+                return TaskOutcome {
+                    task_id: task_id.into(),
+                    status: "paused".into(),
+                    text: "Tugas dihentikan. State tersimpan; lanjutkan dengan /retry.".into(),
+                    error_code: Some("TASK_INTERRUPTED".into()),
+                    trace_id: trace.into(),
+                    exit_code: 5,
+                };
+            }
             Err(e) => {
                 // offline queue for network-class errors
                 if e.code.contains("NETWORK")
@@ -917,6 +1070,7 @@ pub fn delegate(req: Delegate<'_>) -> ToolResult {
         channel: "subagent",
         telegram_chat_id: parent.approval_chat_id().unwrap_or(0),
         cb: &mut cb,
+        external_interrupt: None,
     });
     SCOPED_TOOLS.with(|t| *t.borrow_mut() = prev_tools);
     SCOPED_DEPTH.with(|d| d.set(prev_depth));
@@ -960,6 +1114,7 @@ pub fn run_task_simple(
         channel,
         telegram_chat_id: 0,
         cb: &mut cb,
+        external_interrupt: None,
     });
     if out.status == "completed" {
         ToolResult::ok(out.text)

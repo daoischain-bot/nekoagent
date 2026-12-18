@@ -19,6 +19,8 @@ mod tools;
 mod types;
 mod ui;
 mod util;
+#[cfg(test)]
+mod v14_tests;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -52,6 +54,106 @@ fn clip(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+/// Kunci singleton gateway (flock eksklusif non-blocking).
+/// File yang dikembalikan harus dipegang selama gateway jalan;
+/// drop melepas kunci. Gateway kedua gagal jujur, tidak menimpa pid/socket.
+pub fn try_gateway_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let rc = unsafe {
+        libc::flock(
+            std::os::unix::io::AsRawFd::as_raw_fd(&file),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+/// Baris dashboard jujur: URL hanya berarti jalan bila gateway jalan
+/// dan token diatur.
+pub fn dashboard_status_line(gateway_running: bool, token_ok: bool, url: &str) -> String {
+    if !token_ok {
+        return "aktif, token belum diatur — belum jalan".to_string();
+    }
+    if !gateway_running {
+        return format!(
+            "{} (gateway mati — belum bisa dibuka; neko gateway start)",
+            url
+        );
+    }
+    url.to_string()
+}
+/// Pisahkan model tersimpan dari terbukti jalan.
+/// (saved, proven, pesan)
+pub fn model_save_report(tool_calling_status: &str) -> (bool, bool, String) {
+    if tool_calling_status == "supported" {
+        (
+            true,
+            true,
+            "Model tersimpan dan terbukti jalan: tool-calling didukung.".to_string(),
+        )
+    } else {
+        (
+            true,
+            false,
+            format!(
+                "Model tersimpan, belum terbukti jalan: tool-calling {}.",
+                tool_calling_status
+            ),
+        )
+    }
+}
+fn session_tokens(db: &store::Db, session: &str) -> Option<u64> {
+    let conn = db.lock().unwrap();
+    let total: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM tasks WHERE session_id=?1",
+            rusqlite::params![session],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if total > 0 {
+        Some(total as u64)
+    } else {
+        None
+    }
+}
+fn queue_learn_now(app: &App, session: &str) -> String {
+    let Some(task_id) = store::last_task_id(&app.db, session) else {
+        return "Belum ada tugas terakhir di sesi ini untuk dipelajari.".to_string();
+    };
+    let queued = learning::queue_reflection_forced(
+        &app.cfg,
+        &app.db,
+        &task_id,
+        "chat /learn atau frasa pelajari",
+    );
+    if queued["queued"].as_bool().unwrap_or(false) {
+        let cfg = app.cfg.clone();
+        let db = app.db.clone();
+        let paths = Paths {
+            home: app.paths.home.clone(),
+        };
+        std::thread::spawn(move || {
+            let secrets = Secrets::load(&paths);
+            let _ = learning::process_queued_reflections(&cfg, &secrets, &db, &paths, 3);
+        });
+        "📚 Refleksi tugas terakhir diantrekan sekarang. Promosi hanya bila eval lulus; hasilnya diberitahukan.".to_string()
+    } else {
+        format!(
+            "Tidak bisa antre belajar: {}",
+            queued["reason"].as_str().unwrap_or("tidak diketahui")
+        )
+    }
 }
 fn narrow() -> bool {
     ui::term_width() < 56
@@ -866,11 +968,11 @@ fn cmd_status(app: &App) -> i32 {
         ),
     );
     if let Some(url) = app.cfg.dashboard_url() {
-        if dashboard_token_ok(app) {
-            list_row("•", "Dashboard", &url);
-        } else {
-            list_row("•", "Dashboard", "aktif, token belum diatur — belum jalan");
-        }
+        list_row(
+            "•",
+            "Dashboard",
+            &dashboard_status_line(running, dashboard_token_ok(app), &url),
+        );
     }
     let unknown = store::unknown_intents(&app.db);
     if !unknown.is_empty() {
@@ -1168,7 +1270,7 @@ fn set_model_tested(app: &mut App, model: &str) -> i32 {
     test_cfg.model = model.to_string();
     let key = app.secrets.get(&p.api_key_env);
     let report = {
-        let _quiet = ui::NoEchoGuard::enter();
+        let _quiet = ui::NoEchoGuard::enter_keep_queue();
         let spinner = ui::Spinner::start("mengetes model");
         let r = provider::probe(&test_cfg, key.as_deref(), &[], &app.db, false);
         drop(spinner);
@@ -1178,21 +1280,20 @@ fn set_model_tested(app: &mut App, model: &str) -> i32 {
     let tc = report["capabilities"]["tool_calling"]["status"]
         .as_str()
         .unwrap_or("unknown");
-    if tc != "supported" {
-        println!("Peringatan: tool-calling model ini: {}", tc);
-    }
     if let Some(pr) = app.cfg.providers.iter_mut().find(|x| x.name == p.name) {
         pr.model = model.to_string();
     }
     if let Err(e) = config::save_config(&app.paths, &app.cfg) {
-        eprintln!("{}", e);
+        eprintln!("Model TIDAK tersimpan: {}", e);
         return 3;
     }
-    println!(
-        "Model aktif: {}",
-        ui::cyan(&ui::display_model(&p.name, model))
-    );
-    0
+    let (_saved, proven, msg) = model_save_report(tc);
+    println!("{} {}", msg, ui::cyan(&ui::display_model(&p.name, model)));
+    if proven {
+        0
+    } else {
+        3
+    }
 }
 
 fn parse_manual_model(input: &str) -> Option<String> {
@@ -1209,10 +1310,7 @@ fn prompt_manual_model(current: &str) -> Option<String> {
         if current.is_empty() { "-" } else { current }
     );
     let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return None;
-    }
+    let line = ui::read_line_unbuffered()?;
     parse_manual_model(&line)
 }
 
@@ -1561,6 +1659,23 @@ fn cmd_gateway(app: &mut App, args: &[String]) -> i32 {
 }
 
 fn run_gateway(app: &mut App) -> i32 {
+    let _gateway_lock = match try_gateway_lock(&app.paths.home.join("gateway.lock")) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!(
+                "Gateway sudah jalan (flock gateway.lock dipegang proses lain): {}",
+                e
+            );
+            LogRecord::new(
+                "error",
+                "gateway",
+                "GATEWAY_ALREADY_RUNNING",
+                "gateway kedua ditolak flock singleton",
+            )
+            .emit();
+            return 3;
+        }
+    };
     let stop = AtomicBool::new(false);
     let _ = std::fs::write(gateway_pid_path(&app.paths), std::process::id().to_string());
     scheduler::power_lease_acquire(&app.cfg, "gateway");
@@ -2056,6 +2171,26 @@ fn cmd_skills(app: &App, args: &[String]) -> i32 {
             }
             0
         }
+        Some("approve") => match args.get(1) {
+            Some(name) => match skills::approve_review(&app.paths, &app.db, name) {
+                Ok(_) => {
+                    println!(
+                        "{} Skill '{}' disetujui manusia dan aktif.",
+                        ui::green("✓"),
+                        name
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    2
+                }
+            },
+            None => {
+                eprintln!("Pakai: neko skills approve <nama>");
+                2
+            }
+        },
         Some("show") => match args.get(1) {
             Some(name) => match skills::load(&app.paths, name) {
                 Ok(body) => {
@@ -2089,7 +2224,7 @@ fn cmd_skills(app: &App, args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("Pakai: neko skills list|show|test");
+            eprintln!("Pakai: neko skills list|show|test|approve <nama>");
             2
         }
     }
@@ -2136,8 +2271,23 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
             0
         }
         Some("forget") => {
-            let q = args[1..].join(" ");
-            let n = memory::forget(&app.db, &q);
+            let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+            let q = args[1..]
+                .iter()
+                .filter(|a| *a != "--yes" && *a != "-y")
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if q.trim().is_empty() {
+                eprintln!("Pakai: neko memory forget <kata> [--yes] (query kosong ditolak)");
+                return 2;
+            }
+            let r = memory::forget_guarded(&app.db, &q, yes);
+            if r["needs_confirmation"].as_bool().unwrap_or(false) {
+                eprintln!("{} memori cocok dengan \"{}\". Hapus massal butuh konfirmasi: ulangi dengan --yes.", r["matches"], q);
+                return 2;
+            }
+            let n = r["deleted"].as_i64().unwrap_or(0);
             if n == 0 {
                 empty_state(
                     &format!("Tidak ada memori cocok dengan \"{}\" untuk dilupakan.", q),
@@ -2207,6 +2357,22 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
             }
             0
         }
+        Some("unfreeze") => match args.get(1) {
+            Some(name) => match mcp::unfreeze(&app.db, name) {
+                Ok(()) => {
+                    println!("{} Server MCP '{}' dicairkan manual. Discover berikutnya mem-pin definisi yang sudah ditinjau.", ui::green("✓"), name);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    2
+                }
+            },
+            None => {
+                eprintln!("Pakai: neko mcp unfreeze <server>");
+                2
+            }
+        },
         Some("test") => match args.get(1) {
             Some(name) => {
                 let discovered = {
@@ -2504,10 +2670,9 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
     println!("\n{}", ui::approval_box(summary, risk));
     print!("{} ", ui::amber("Pilih [1/2/3]:"));
     let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
+    let Some(line) = ui::read_line_unbuffered() else {
         return 0;
-    }
+    };
     let choice = approval_choice(&line);
     LogRecord::new(
         "info",
@@ -2591,6 +2756,17 @@ fn make_callbacks(
     agent::AgentCallbacks,
     std::rc::Rc<std::cell::RefCell<TurnState>>,
 ) {
+    make_callbacks_over(db, yes, json_mode, None)
+}
+fn make_callbacks_over(
+    db: &store::Db,
+    yes: bool,
+    json_mode: bool,
+    over: Option<agent::OverState>,
+) -> (
+    agent::AgentCallbacks,
+    std::rc::Rc<std::cell::RefCell<TurnState>>,
+) {
     use std::cell::RefCell;
     use std::collections::HashSet;
     use std::rc::Rc;
@@ -2652,6 +2828,9 @@ fn make_callbacks(
         approve: Box::new(move |summary, risk, hash| {
             if yes {
                 return true;
+            }
+            if over.as_ref().map(|o| o.active()).unwrap_or(false) {
+                return true; // /over aktif: tanpa minta izin (deny list tetap di tools)
             }
             if always.borrow().contains(hash) {
                 return true;
@@ -2724,6 +2903,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
             channel: "cli",
             telegram_chat_id: 0,
             cb: &mut cb,
+            external_interrupt: None,
         })
     };
     agent::INTERRUPT.store(false, Ordering::SeqCst);
@@ -2974,7 +3154,12 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         None => store::create_session(&app.db, None, "utama", "main"),
     };
     store::cli_session_remember(&app.db, &session);
-    if narrow() {
+    let over = agent::OverState::new();
+    let alt = ui::AltScreen::enter();
+    if alt.active() {
+        // TUI full-screen Header D: garis atas NEKO AGENT, area chat
+        // scroll, prompt di atas statusline. Keluar: riwayat shell kembali.
+    } else if narrow() {
         println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
         list_row("•", "Model", &model);
         list_row("•", "Gateway", app.cfg.gateway_mode_label());
@@ -2991,7 +3176,9 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
             )
         );
     }
-    println!("{}", ui::footer());
+    if !alt.active() {
+        println!("{}", ui::footer());
+    }
     if resumed.is_some() && store::session_node_count(&app.db, &session) > 0 {
         println!(
             "{}",
@@ -2999,15 +3186,39 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         );
     }
     let mut editor = ui::LineEditor::new();
+    editor.alt_screen = alt.active();
     let mut last_goal = String::new();
     loop {
+        if alt.active() {
+            let model_now = app
+                .cfg
+                .provider_for_role("brain")
+                .map(|p| ui::display_model(&p.name, &p.model))
+                .unwrap_or_else(|| "belum diatur".into());
+            let (w, _) = ui::term_size();
+            let status = ui::statusline(
+                VERSION,
+                &model_now,
+                &app.cfg.power.gateway_mode,
+                android::battery_percent(),
+                &session[..session.len().min(12)],
+                session_tokens(&app.db, &session),
+                over.active(),
+                w,
+            );
+            alt.draw("", &status);
+            alt.goto_prompt();
+        }
         let line = match editor.read_line(&ui::prompt()) {
             Some(l) => l,
             None => {
-                println!();
+                if !alt.active() {
+                    println!();
+                }
                 return 0;
             }
         };
+        alt.goto_scroll_bottom();
         let input = line.trim().to_string();
         if input.is_empty() {
             continue;
@@ -3020,6 +3231,46 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                     session = store::create_session(&app.db, None, "utama", "main");
                     store::cli_session_remember(&app.db, &session);
                     println!("{}", ui::gray("Sesi baru."));
+                }
+                "over" => {
+                    if parts.get(1).map(|a| a.trim().eq_ignore_ascii_case("off")).unwrap_or(false) {
+                        over.set(false);
+                        println!("{}", ui::gray("/over mati: izin diminta lagi seperti biasa."));
+                    } else {
+                        over.set(true);
+                        println!("{}", ui::amber("⚡ /over AKTIF: tanpa minta izin selama aktif (sesi saja, tidak permanen). Matikan: /over off"));
+                    }
+                }
+                "session" => {
+                    match parts.get(1).map(|a| a.trim()).filter(|a| !a.is_empty()) {
+                        None => {
+                            for row in store::list_sessions(&app.db, 20) {
+                                let id = row["id"].as_str().unwrap_or("");
+                                println!("{} {} — {}",
+                                    if id == session { "●" } else { "○" },
+                                    &id[..id.len().min(24)],
+                                    row["title"].as_str().unwrap_or(""));
+                            }
+                            println!("{}", ui::gray("Pindah: /session <awalan-id-unik> · Baru: /new"));
+                        }
+                        Some(prefix) => match store::resolve_session_prefix(&app.db, prefix) {
+                            Ok(id) => {
+                                session = id;
+                                store::cli_session_remember(&app.db, &session);
+                                println!("{}", ui::gray(&format!("Pindah ke sesi {}.", &session[..session.len().min(24)])));
+                            }
+                            Err(e) => println!("Tidak bisa pindah sesi: {}", e),
+                        },
+                    }
+                }
+                "learn" => println!("{}", queue_learn_now(app, &session)),
+                "browser" => {
+                    if parts.get(1).map(|a| a.trim().eq_ignore_ascii_case("resume")).unwrap_or(false) {
+                        let r = browser::human_resume(&format!("cli:{}", session));
+                        println!("{}", r.output);
+                    } else {
+                        println!("Pakai: /browser resume");
+                    }
                 }
                 "permissions" => cmd_permissions(app, parts.get(1).copied()),
                 "status" => {
@@ -3034,7 +3285,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 }
                 "stop" => {
                     if agent::TASK_RUNNING.load(Ordering::SeqCst) {
-                        agent::INTERRUPT.store(true, Ordering::SeqCst);
+                        agent::interrupt_all_running();
                         println!("{}", ui::amber("Interupsi diminta."));
                     } else {
                         // Idle: jangan racuni turn berikutnya.
@@ -3046,7 +3297,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                     if last_goal.is_empty() {
                         println!("Belum ada tugas untuk diulang.");
                     } else {
-                        run_chat_turn(app, &session, &last_goal.clone());
+                        run_chat_turn(app, &session, &last_goal.clone(), &over);
                     }
                 }
                 "logs" => {
@@ -3074,23 +3325,31 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                     cmd_cron(app, &["list".into()]);
                 }
                 other => println!(
-                    "Slash tidak dikenal: /{} — /new /status /model /stop /retry /logs /doctor /settings /skills /memory /cron /permissions /exit",
+                    "Slash tidak dikenal: /{} — /new /session /over /learn /browser resume /status /model /stop /retry /logs /doctor /settings /skills /memory /cron /permissions /exit",
                     other
                 ),
             }
             continue;
         }
+        if learning::learn_trigger(&input) && input.split_whitespace().count() <= 6 {
+            println!("{}", queue_learn_now(app, &session));
+            continue;
+        }
+        let learn_after = learning::learn_trigger(&input);
         last_goal = input.clone();
         println!("{}", ui::user_msg(app.cfg.user_label(), &input));
-        run_chat_turn(app, &session, &input);
+        run_chat_turn(app, &session, &input, &over);
+        if learn_after {
+            println!("{}", queue_learn_now(app, &session));
+        }
     }
 }
 
-fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
+fn run_chat_turn(app: &mut App, session: &str, goal: &str, over: &agent::OverState) {
     println!("{}", ui::neko_label());
     agent::INTERRUPT.store(false, Ordering::SeqCst);
     reset_ctrl_c_count();
-    let (mut cb, turn) = make_callbacks(&app.db, false, false);
+    let (mut cb, turn) = make_callbacks_over(&app.db, false, false, Some(over.clone()));
     let out = {
         // Log tidak bocor ke chat selama turn berjalan; ketikan saat
         // menunggu tidak mengotori output dan tidak bocor ke prompt.
@@ -3106,6 +3365,7 @@ fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
             channel: "cli",
             telegram_chat_id: 0,
             cb: &mut cb,
+            external_interrupt: None,
         })
     };
     agent::INTERRUPT.store(false, Ordering::SeqCst);

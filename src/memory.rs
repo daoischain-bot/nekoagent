@@ -89,6 +89,18 @@ pub fn add(db: &Db, entry: MemoryEntry<'_>) -> String {
         trust,
         confidence,
     } = entry;
+    // Kunci memory core: layer core hanya boleh ditulis sumber user/
+    // trusted. Tulisan agent/model diturunkan ke recall, tidak pernah
+    // masuk prompt inti diam-diam.
+    let layer = if layer == "core" && !matches!(trust, "user" | "trusted" | "user_instruction") {
+        log_warn(
+            "MEMORY_CORE_LOCKED",
+            "tulisan core dari sumber tidak tepercaya diturunkan ke recall",
+        );
+        "recall"
+    } else {
+        layer
+    };
     let clean = crate::log::redact(content.trim());
     if clean.is_empty() {
         log_warn("MEMORY_ADD_EMPTY", "memori kosong ditolak");
@@ -351,6 +363,22 @@ pub fn search(db: &Db, query: &str, limit: usize) -> Vec<Value> {
     }
 }
 
+/// Search dengan scope owner: hanya memori milik owner ini, user, atau
+/// global/agent bersama. Memori owner lain tidak bocor lintas sesi.
+pub fn search_scoped(db: &Db, query: &str, limit: usize, owner: &str) -> Vec<Value> {
+    search(db, query, limit.saturating_mul(4).max(limit))
+        .into_iter()
+        .filter(|h| {
+            let o = h["owner"].as_str().unwrap_or("");
+            o.is_empty()
+                || o == owner
+                || matches!(o, "user" | "jack" | "agent" | "main")
+                    && (owner == "main" || o != "main" || h["scope"].as_str() == Some("global"))
+        })
+        .take(limit)
+        .collect()
+}
+
 /// Core memory blocks for the system prompt: SOUL.md / USER.md / MEMORY.md from
 /// the agent home plus DB layer='core', bounded by cfg.memory.core_max_chars.
 /// A changed file hash since last load is logged (conflict/change detection).
@@ -398,7 +426,7 @@ pub fn core_blocks(db: &Db, paths: &Paths, cfg: &Config) -> String {
     if remaining > 100 {
         let conn = db.lock().unwrap();
         let prepared = conn.prepare(
-            "SELECT content, source, trust FROM memory WHERE layer='core' AND status='active' \
+            "SELECT content, source, trust FROM memory WHERE layer='core' AND status='active' AND trust IN ('user','trusted','user_instruction') \
              ORDER BY confidence DESC, updated_ms DESC LIMIT 100",
         );
         match prepared {
@@ -450,7 +478,46 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// Tombstone by id or by content query. Propagates along supersedes links in
 /// both directions; FTS entries are removed so search can never resurface it.
-pub fn forget(db: &Db, id_or_query: &str) -> usize {
+/// Forget terjaga: hapus massal (>1 cocok) butuh konfirmasi eksplisit.
+pub fn forget_guarded(db: &Db, id_or_query: &str, confirmed: bool) -> Value {
+    if id_or_query.trim().is_empty() {
+        return json!({"deleted": 0, "needs_confirmation": false, "error": "query kosong ditolak"});
+    }
+    let matches = forget_candidates(db, id_or_query);
+    if matches > 1 && !confirmed {
+        log_warn(
+            "MEMORY_FORGET_NEEDS_CONFIRM",
+            format!(
+                "forget '{}' cocok {} memori; butuh konfirmasi",
+                util::truncate(id_or_query, 60),
+                matches
+            ),
+        );
+        return json!({"deleted": 0, "needs_confirmation": true, "matches": matches});
+    }
+    json!({"deleted": forget_inner(db, id_or_query), "needs_confirmation": false, "matches": matches})
+}
+fn forget_candidates(db: &Db, id_or_query: &str) -> usize {
+    let conn = db.lock().unwrap();
+    let by_id: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memory WHERE id=?1 AND status='active'",
+            params![id_or_query],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if by_id > 0 {
+        return by_id as usize;
+    }
+    let pat = format!("%{}%", id_or_query.to_lowercase().replace('%', ""));
+    conn.query_row(
+        "SELECT COUNT(*) FROM memory WHERE status='active' AND lower(content) LIKE ?1",
+        params![pat],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0) as usize
+}
+fn forget_inner(db: &Db, id_or_query: &str) -> usize {
     let conn = db.lock().unwrap();
     let mut seeds: Vec<String> = vec![];
     let by_id: Option<String> = conn
@@ -975,7 +1042,7 @@ mod tests {
         );
         assert_eq!(again, id);
         // tombstone removes from search (FTS + status filter)
-        assert_eq!(forget(&db, &id), 1);
+        assert_eq!(forget_guarded(&db, &id, false)["deleted"], 1);
         assert!(search(&db, "kopi tubruk", 10).is_empty());
         assert_eq!(search(&db, "Indramayu", 10).len(), 1);
         let _ = std::fs::remove_dir_all(dir);

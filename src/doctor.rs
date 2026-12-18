@@ -219,7 +219,7 @@ fn passive(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, c: &mut Chec
             if secrets.get(&p.api_key_env).is_some() {
                 c.ok(
                     "provider",
-                    "provider brain terkonfigurasi dan API key ada",
+                    "provider brain terkonfigurasi dan API key ada (belum terbukti jalan; tes: neko doctor --active / neko provider test)",
                     json!({"name": p.name, "protocol": p.protocol, "model": p.model}),
                 );
             } else {
@@ -266,7 +266,7 @@ fn passive(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, c: &mut Chec
             Value::Null,
         );
     } else {
-        c.ok("telegram", "Telegram aktif dengan allowlist",
+        c.ok("telegram", "Telegram terkonfigurasi dengan allowlist (polling belum tentu jalan; cek gateway status)",
             json!({"allowlist": cfg.telegram.allowlist.len(), "group_policy": cfg.telegram.group_policy}));
     }
     // db: integrity, FTS5, WAL, skema
@@ -430,7 +430,7 @@ fn passive(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, c: &mut Chec
         let detail = json!({"primary": cfg.browser.primary_engine, "fallback": cfg.browser.fallback_engine,
             "obscura": obscura_path, "chromium": chromium_path});
         if obscura_ok {
-            c.ok("browser", "Obscura (browser utama) ditemukan", detail);
+            c.ok("browser", "Obscura (browser utama) ditemukan (belum terbukti jalan; tes mendalam: neko doctor --deep)", detail);
         } else if chromium_ok {
             c.add("browser", "belum_diatur",
                 "Obscura belum ada; browsing jatuh ke Chromium (lebih berat)",

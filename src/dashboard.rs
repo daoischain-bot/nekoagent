@@ -630,7 +630,7 @@ fn status_value(ctx: &Ctx) -> Value {
     })
 }
 
-fn tasks_value(db: &Db, limit: usize) -> Value {
+pub fn tasks_value(db: &Db, limit: usize) -> Value {
     let conn = db.lock().unwrap();
     let mut out = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
@@ -638,7 +638,7 @@ fn tasks_value(db: &Db, limit: usize) -> Value {
          FROM tasks ORDER BY created_ms DESC LIMIT ?1") {
         if let Ok(rows) = stmt.query_map(rusqlite::params![limit as i64], |r| Ok(json!({
             "id": r.get::<_, String>(0)?, "session_id": r.get::<_, String>(1)?,
-            "goal": util::truncate(&r.get::<_, String>(2)?, 300),
+            "goal": util::truncate(&crate::log::redact(&r.get::<_, String>(2)?), 300),
             "status": r.get::<_, String>(3)?, "step": r.get::<_, i64>(4)?,
             "tokens_in": r.get::<_, i64>(5)?, "tokens_out": r.get::<_, i64>(6)?,
             "cost": r.get::<_, f64>(7)?, "created_ms": r.get::<_, i64>(8)?,
@@ -651,13 +651,13 @@ fn tasks_value(db: &Db, limit: usize) -> Value {
     json!({"tasks": out})
 }
 
-fn metrics_value(db: &Db) -> Value {
+pub fn metrics_value(db: &Db) -> Value {
     let conn = db.lock().unwrap();
     let (tokens_in, tokens_out, cost, tasks_total, tasks_done, tasks_failed) = conn
         .query_row(
             "SELECT COALESCE(SUM(tokens_in),0), COALESCE(SUM(tokens_out),0), COALESCE(SUM(cost),0),
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN status IN ('done','completed') THEN 1 ELSE 0 END),0),
                 COALESCE(SUM(CASE WHEN status IN ('failed','error') THEN 1 ELSE 0 END),0)
          FROM tasks",
             [],
@@ -843,10 +843,31 @@ fn route(stream: &mut TcpStream, ctx: &Ctx, req: &Request, csrf: &str) {
     }
 }
 
+/// Parse form settings: checkbox tidak tercentang tidak terkirim
+/// browser, jadi marker *_present membedakan "dimatikan" dari
+/// "tidak diubah". Tanpa ini heartbeat/learning tidak bisa dimatikan.
+pub fn parse_settings_form(body: &str) -> (Option<String>, Option<bool>, Option<bool>) {
+    let form = parse_query(body);
+    let mode = form.get("gateway_mode").cloned();
+    let flag = |name: &str| -> Option<bool> {
+        if form.contains_key(&format!("{}_present", name)) || form.contains_key(name) {
+            Some(
+                form.get(name)
+                    .map(|v| v == "1" || v == "on")
+                    .unwrap_or(false),
+            )
+        } else {
+            None
+        }
+    };
+    (mode, flag("heartbeat"), flag("learning"))
+}
 fn handle_settings(stream: &mut TcpStream, ctx: &Ctx, req: &Request) {
     let form = parse_query(&req.body);
+    let (mode_parsed, heartbeat_parsed, learning_parsed) = parse_settings_form(&req.body);
+    let _ = &form;
     let mut cfg = crate::config::load_config(&ctx.paths);
-    if let Some(mode) = form.get("gateway_mode") {
+    if let Some(mode) = &mode_parsed {
         if !matches!(mode.as_str(), "reliable" | "battery_saver" | "mixed") {
             log_err(
                 "DASHBOARD_SETTINGS",
@@ -865,11 +886,11 @@ fn handle_settings(stream: &mut TcpStream, ctx: &Ctx, req: &Request) {
         }
         cfg.power.gateway_mode = mode.clone();
     }
-    if let Some(v) = form.get("heartbeat") {
-        cfg.features.heartbeat = v == "1" || v == "on";
+    if let Some(v) = heartbeat_parsed {
+        cfg.features.heartbeat = v;
     }
-    if let Some(v) = form.get("learning") {
-        cfg.features.learning = v == "1" || v == "on";
+    if let Some(v) = learning_parsed {
+        cfg.features.learning = v;
     }
     match crate::config::save_config(&ctx.paths, &cfg) {
         Ok(_) => {
@@ -1159,6 +1180,7 @@ fn render_page(ctx: &Ctx, req: &Request, csrf: &str) -> String {
         "<form method=\"post\" action=\"/settings\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
          <p>Mode gateway: {}{}{}</p>\
+         <input type=\"hidden\" name=\"heartbeat_present\" value=\"1\"><input type=\"hidden\" name=\"learning_present\" value=\"1\">\
          <p><label><input type=\"checkbox\" name=\"heartbeat\" value=\"1\"{}> Heartbeat</label> \
          <label><input type=\"checkbox\" name=\"learning\" value=\"1\"{}> Learning</label></p>\
          <button type=\"submit\">Simpan</button></form>\

@@ -1223,14 +1223,34 @@ fn read_sse<F>(
 where
     F: FnMut(&str, &str) -> Result<(), ProviderError>,
 {
-    let reader = BufReader::new(resp.into_reader());
+    // Baca di thread terpisah + channel: Ctrl-C/interrupt per task
+    // memutus streaming per chunk (cek tiap 100ms), termasuk saat
+    // provider diam di tengah stream, bukan menunggu timeout baca.
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines() {
+            let msg = line.map_err(|e| e.to_string());
+            let done = msg.is_err();
+            if tx.send(msg).is_err() || done {
+                break;
+            }
+        }
+    });
     let mut event_name = String::new();
     let mut data_buf = String::new();
     let mut total: usize = 0;
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(e) => return Err(req.fail(stream_broken(&e.to_string(), has_output()), endpoint)),
+    loop {
+        if crate::agent::interrupt_requested() {
+            let mut e = pure_err("TASK_INTERRUPTED", "streaming dihentikan user", false, None);
+            e.partial_output = has_output();
+            return Err(e);
+        }
+        let line = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => return Err(req.fail(stream_broken(&e, has_output()), endpoint)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         total += line.len() + 1;
         if total > MAX_STREAM_BYTES {
@@ -1259,7 +1279,11 @@ where
             }
             data_buf.push_str(d.strip_prefix(' ').unwrap_or(d));
         }
-        // baris komentar SSE (diawali ':') dan field lain diabaikan
+    }
+    if crate::agent::interrupt_requested() {
+        let mut e = pure_err("TASK_INTERRUPTED", "streaming dihentikan user", false, None);
+        e.partial_output = has_output();
+        return Err(e);
     }
     if !data_buf.is_empty() {
         feed(&event_name, data_buf.trim_end_matches('\n')).map_err(|e| req.fail(e, endpoint))?;

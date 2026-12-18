@@ -102,7 +102,13 @@ fn free_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
-fn http_get_json(host: &str, port: u16, path: &str, timeout: Duration) -> Result<Value, String> {
+fn http_get_json_token(
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout: Duration,
+    token: Option<&str>,
+) -> Result<Value, String> {
     let mut stream = TcpStream::connect_timeout(
         &format!("{}:{}", host, port)
             .parse()
@@ -112,10 +118,13 @@ fn http_get_json(host: &str, port: u16, path: &str, timeout: Duration) -> Result
     .map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {}\r\nX-Obscura-Token: {}\r\n", t, t))
+        .unwrap_or_default();
     write!(
         stream,
-        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-        path, host, port
+        "GET {} HTTP/1.1\r\nHost: {}:{}\r\n{}Connection: close\r\n\r\n",
+        path, host, port, auth
     )
     .map_err(|e| e.to_string())?;
     let mut raw = String::new();
@@ -130,6 +139,31 @@ fn http_get_json(host: &str, port: u16, path: &str, timeout: Duration) -> Result
     serde_json::from_str(&body[start..=end]).map_err(|e| e.to_string())
 }
 
+/// Pin host CDP: URL websocket dari server harus persis 127.0.0.1:port
+/// yang kita spawn; host/port lain ditolak. Token Obscura dikirim
+/// sebagai query token= agar server bisa memverifikasi kliennya.
+pub fn pin_cdp_ws_url(url: &str, port: u16, token: Option<&str>) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("ws://")
+        .ok_or_else(|| format!("URL CDP bukan ws://: {}", url))?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority != format!("127.0.0.1:{}", port) {
+        return Err(berr(
+            "BROWSER_CDP_HOST_PIN",
+            format!("host CDP {} tidak cocok pin 127.0.0.1:{}", authority, port),
+        ));
+    }
+    match token {
+        Some(t) if !t.is_empty() => {
+            let sep = if path.contains('?') { "&" } else { "?" };
+            Ok(format!("ws://{}{}{}token={}", authority, path, sep, t))
+        }
+        _ => Ok(url.to_string()),
+    }
+}
 fn ws_connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, String> {
     // ws://host:port/path (loopback CDP only; wss not needed locally)
     let rest = url
@@ -599,7 +633,7 @@ impl BrowserSession {
                 };
                 let token = util::random_hex(16);
                 let mut cmd = engine_command(bin);
-                cmd.args(["serve", "--port", &port.to_string()]);
+                cmd.args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()]);
                 // Random token via env (honored if the build supports it);
                 // the socket itself is loopback-only.
                 cmd.env("OBSCURA_CDP_TOKEN", &token)
@@ -616,7 +650,7 @@ impl BrowserSession {
                         )
                     })?;
                 Self::drain_stderr(&mut child, "obscura");
-                let ws_url = Self::poll_cdp_ws(&mut child, port, "obscura")?;
+                let ws_url = Self::poll_cdp_ws_token(&mut child, port, "obscura", Some(&token))?;
                 let ws = match ws_connect(&ws_url) {
                     Ok(ws) => ws,
                     Err(e) => {
@@ -715,6 +749,14 @@ impl BrowserSession {
     }
 
     fn poll_cdp_ws(child: &mut Child, port: u16, engine: &str) -> Result<String, String> {
+        Self::poll_cdp_ws_token(child, port, engine, None)
+    }
+    fn poll_cdp_ws_token(
+        child: &mut Child,
+        port: u16,
+        engine: &str,
+        token: Option<&str>,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
@@ -728,23 +770,33 @@ impl BrowserSession {
                 ));
             }
             // Prefer a page target; fall back to the browser-level endpoint.
-            if let Ok(list) = http_get_json("127.0.0.1", port, "/json/list", Duration::from_secs(2))
-            {
+            if let Ok(list) = http_get_json_token(
+                "127.0.0.1",
+                port,
+                "/json/list",
+                Duration::from_secs(2),
+                token,
+            ) {
                 if let Some(arr) = list.as_array() {
                     for t in arr {
                         if t.get("type").and_then(|v| v.as_str()) == Some("page") {
                             if let Some(ws) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
                             {
-                                return Ok(ws.to_string());
+                                return pin_cdp_ws_url(ws, port, token);
                             }
                         }
                     }
                 }
             }
-            if let Ok(v) = http_get_json("127.0.0.1", port, "/json/version", Duration::from_secs(2))
-            {
+            if let Ok(v) = http_get_json_token(
+                "127.0.0.1",
+                port,
+                "/json/version",
+                Duration::from_secs(2),
+                token,
+            ) {
                 if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(|x| x.as_str()) {
-                    return Ok(ws.to_string());
+                    return pin_cdp_ws_url(ws, port, token);
                 }
             }
             if Instant::now() > deadline {
@@ -947,7 +999,7 @@ impl BrowserSession {
     el.setAttribute('data-neko-ref', ref);
     out.push({ref: '@' + ref, tag: el.tagName.toLowerCase(),
       type: el.getAttribute('type') || '',
-      text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
+      text: ((el.getAttribute('type') === 'password' ? '' : (el.innerText || el.value || '')) || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
       href: el.href || '', placeholder: el.getAttribute('placeholder') || '',
       name: el.getAttribute('name') || ''});
     if (n >= 200) break;
@@ -979,7 +1031,7 @@ impl BrowserSession {
         if let Some(u) = parsed.get("url").and_then(|u| u.as_str()) {
             self.current_url = u.to_string();
         }
-        Ok(parsed)
+        Ok(sanitize_snapshot(parsed))
     }
 
     fn resolve_selector(&self, ref_or_selector: &str) -> Result<String, String> {
@@ -1300,6 +1352,48 @@ impl Drop for BrowserSession {
     }
 }
 
+/// Snapshot tidak pernah memuat nilai password: elemen type=password
+/// teksnya dikosongkan di sisi Rust juga (defense in depth dari JS).
+pub fn sanitize_snapshot(mut snap: Value) -> Value {
+    if let Some(els) = snap.get_mut("elements").and_then(|e| e.as_array_mut()) {
+        for el in els.iter_mut() {
+            if el.get("type").and_then(|t| t.as_str()) == Some("password") {
+                el["text"] = json!("");
+                el["value"] = json!("");
+            }
+        }
+    }
+    snap
+}
+/// Sesi browser per owner: owner pertama yang membuka sesi memilikinya;
+/// owner lain ditolak sampai sesi ditutup/idle.
+pub fn owner_allowed(current: Option<&str>, requester: &str) -> bool {
+    match current {
+        None => true,
+        Some(o) => o == requester,
+    }
+}
+/// Resume handoff hanya oleh manusia (slash CLI/Telegram terautentikasi),
+/// bukan tool model.
+pub fn human_resume(owner: &str) -> ToolResult {
+    let mut guard = static_session().lock().unwrap();
+    expire_idle_session(&mut guard);
+    match guard.as_mut() {
+        Some(slot) => {
+            if !owner_allowed(slot.owner.as_deref(), owner) && owner != "human" {
+                return ToolResult::err("BROWSER_OWNER_MISMATCH", "sesi browser milik owner lain");
+            }
+            slot.last_used = Instant::now();
+            slot.session.handed_off = false;
+            ToolResult::ok(format!(
+                "handoff selesai oleh manusia, otomasi lanjut di {}",
+                slot.session.current_url
+            ))
+        }
+        None => ToolResult::err("BROWSER_NOT_OPEN", "browser belum terbuka"),
+    }
+}
+
 // ---------------------------------------------------------------- tool + doctor
 /// Sesi global tunggal + cap waktu pakai terakhir untuk idle-close.
 /// Tanpa ini browser (mungkin dalam keadaan login) hidup selamanya.
@@ -1307,6 +1401,7 @@ struct SessionSlot {
     session: BrowserSession,
     last_used: Instant,
     idle_timeout: Duration,
+    owner: Option<String>,
 }
 fn static_session() -> &'static Mutex<Option<SessionSlot>> {
     static SESSION: OnceLock<Mutex<Option<SessionSlot>>> = OnceLock::new();
@@ -1446,8 +1541,47 @@ pub fn browser_tool(
     args: &Value,
     approve: &mut dyn FnMut(&str, &str, &str) -> bool,
 ) -> ToolResult {
+    browser_tool_owner(cfg, paths, args, approve, "cli")
+}
+pub fn browser_tool_owner(
+    cfg: &Config,
+    paths: &Paths,
+    args: &Value,
+    approve: &mut dyn FnMut(&str, &str, &str) -> bool,
+    owner: &str,
+) -> ToolResult {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let mode = cfg.agent.permission_mode.as_str();
+    if action == "resume" {
+        // Model tidak boleh resume handoff sendiri.
+        log_browser(
+            "warn",
+            "BROWSER_RESUME_DENIED",
+            "resume via tool ditolak; hanya manusia".into(),
+        );
+        return ToolResult::err("BROWSER_HUMAN_RESUME_REQUIRED",
+            "resume handoff hanya oleh manusia: kirim /browser resume di chat/Telegram sesudah langkah manual selesai");
+    }
+    if matches!(
+        action,
+        "navigate"
+            | "snapshot"
+            | "click"
+            | "type"
+            | "screenshot"
+            | "download"
+            | "handoff"
+            | "close"
+    ) {
+        let mut guard = static_session().lock().unwrap();
+        expire_idle_session(&mut guard);
+        if let Some(slot) = guard.as_ref() {
+            if !owner_allowed(slot.owner.as_deref(), owner) {
+                return ToolResult::err("BROWSER_OWNER_MISMATCH",
+                    "sesi browser sedang dipakai owner lain; tunggu idle-close atau tutup dari owner itu");
+            }
+        }
+    }
     match action {
         "doctor" => {
             let d = doctor(cfg, paths);
@@ -1525,7 +1659,7 @@ pub fn browser_tool(
                         format!("human handoff di {}; otomasi berhenti", s.current_url),
                     );
                     ToolResult::ok(format!(
-                        "HUMAN HANDOFF — otomasi berhenti.\nURL saat ini: {}\nAlasan: {}\nSelesaikan langkah manual (login/CAPTCHA/2FA/pembayaran) di browser, lalu kirim aksi browser resume untuk melanjutkan. Agent tidak akan mengklik/mengetik selama handoff.",
+                        "HUMAN HANDOFF — otomasi berhenti.\nURL saat ini: {}\nAlasan: {}\nSelesaikan langkah manual (login/CAPTCHA/2FA/pembayaran) di browser, lalu kirim /browser resume di chat/Telegram untuk melanjutkan. Agent tidak akan mengklik/mengetik selama handoff.",
                         s.current_url,
                         args.get("reason").and_then(|v| v.as_str()).unwrap_or("butuh manusia")))
                 }
@@ -1535,28 +1669,10 @@ pub fn browser_tool(
                 ),
             }
         }
-        "resume" => {
-            if mode == "read-only" {
-                return ToolResult::err(
-                    "BROWSER_READ_ONLY",
-                    "mode read-only: aksi browser resume ditolak",
-                );
-            }
-            let mut guard = static_session().lock().unwrap();
-            expire_idle_session(&mut guard);
-            match guard.as_mut() {
-                Some(slot) => {
-                    slot.last_used = Instant::now();
-                    let s = &mut slot.session;
-                    s.handed_off = false;
-                    ToolResult::ok(format!(
-                        "handoff selesai, otomasi lanjut di {}",
-                        s.current_url
-                    ))
-                }
-                None => ToolResult::err("BROWSER_NOT_OPEN", "browser belum terbuka"),
-            }
-        }
+        "resume" => ToolResult::err(
+            "BROWSER_HUMAN_RESUME_REQUIRED",
+            "resume hanya oleh manusia (/browser resume)",
+        ),
         "navigate" | "snapshot" | "click" | "type" | "screenshot" | "download" => {
             if mode == "read-only"
                 && matches!(
@@ -1635,6 +1751,7 @@ pub fn browser_tool(
                             session: s,
                             last_used: Instant::now(),
                             idle_timeout: Duration::from_secs(cfg.browser.idle_timeout_seconds),
+                            owner: Some(owner.to_string()),
                         })
                     }
                     Err(e) => return tool_err_from(e),

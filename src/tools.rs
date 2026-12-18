@@ -543,6 +543,10 @@ pub(crate) struct BashAnalysis {
     pub mutating: bool,
     pub outward: bool,
     pub read_only_safe: bool,
+    /// Expansion/sweep/git-diff: wajib prompt walau tidak destruktif,
+    /// kecuali /over aktif (approve callback yang memutuskan).
+    pub needs_prompt: bool,
+    pub prompt_reason: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1865,6 +1869,61 @@ pub(crate) fn analyze_bash(cmd: &str) -> BashAnalysis {
             && words
                 .iter()
                 .any(|w| w.contains('$') && !w.contains("$()") && !w.contains("$(())"));
+        // --- wajib prompt: expansion, glob/sweep, git diff ---
+        let expansion =
+            words.iter().any(|w| {
+                w.contains('$')
+                    || w.contains('`')
+                    || w.starts_with('~')
+                    || (w.contains('{') && w.contains(',') && w.contains('}'))
+            }) && !matches!(cmd_base.as_str(), "awk" | "gawk" | "mawk" | "nawk" | "sed");
+        let glob = words.iter().skip(1).any(|w| {
+            (w.contains('*') || w.contains('?') || (w.contains('[') && w.contains(']')))
+                && !matches!(
+                    cmd_base.as_str(),
+                    "grep" | "egrep" | "fgrep" | "rg" | "awk" | "sed" | "echo" | "printf"
+                )
+        });
+        let sweep = (matches!(
+            cmd_base.as_str(),
+            "grep"
+                | "egrep"
+                | "fgrep"
+                | "rg"
+                | "find"
+                | "du"
+                | "tree"
+                | "ls"
+                | "cat"
+                | "head"
+                | "tail"
+        ) && words.iter().skip(1).any(|w| {
+            matches!(w.as_str(), "/" | "~" | ".." | "../" | "." | "./")
+                || w.starts_with("/data")
+                || w.starts_with("/etc")
+                || w.starts_with("/home")
+                || w == "-r"
+                || w == "-R"
+                || w == "--recursive"
+                || w.starts_with("-r") && w.len() <= 4 && cmd_base.starts_with("grep")
+        })) || (cmd_base == "find"
+            && words.iter().skip(1).any(|w| !w.starts_with('-')));
+        let git_diff = cmd_base == "git" && words.iter().any(|w| w == "diff");
+        if expansion || glob || sweep || git_diff {
+            out.needs_prompt = true;
+            if out.prompt_reason.is_empty() {
+                out.prompt_reason = if git_diff {
+                    "git diff"
+                } else if expansion {
+                    "ekspansi shell"
+                } else if glob {
+                    "glob/sweep file"
+                } else {
+                    "sweep rekursif"
+                };
+            }
+            out.read_only_safe = false;
+        }
         let f = classify_words(&words);
         if out.deny.is_none() {
             out.deny = f.deny;
@@ -1880,6 +1939,12 @@ pub(crate) fn analyze_bash(cmd: &str) -> BashAnalysis {
             }
         }
     }
+    if !lexed.substitutions.is_empty() {
+        out.needs_prompt = true;
+        if out.prompt_reason.is_empty() {
+            out.prompt_reason = "substitusi perintah";
+        }
+    }
     for inner in &lexed.substitutions {
         let sub = analyze_bash(inner);
         if out.deny.is_none() {
@@ -1890,6 +1955,12 @@ pub(crate) fn analyze_bash(cmd: &str) -> BashAnalysis {
         out.outward |= sub.outward;
         if !sub.read_only_safe {
             out.read_only_safe = false;
+        }
+        if sub.needs_prompt {
+            out.needs_prompt = true;
+            if out.prompt_reason.is_empty() {
+                out.prompt_reason = sub.prompt_reason;
+            }
         }
     }
     if out.deny.is_some() {
@@ -1928,17 +1999,74 @@ pub(crate) fn bash_allow_matches(pattern: &str, command: &str) -> bool {
     if pattern.is_empty() || pattern == "*" {
         return false;
     }
-    if command != pattern {
-        match command.strip_prefix(pattern) {
-            Some(rest) if rest.starts_with(char::is_whitespace) => {}
-            _ => return false,
+    if command.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&'
+                | '|'
+                | '>'
+                | '<'
+                | '`'
+                | '\n'
+                | '$'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '~'
+        )
+    }) {
+        return false;
+    }
+    let ptoks: Vec<&str> = pattern.split_whitespace().collect();
+    let ctoks: Vec<&str> = command.split_whitespace().collect();
+    if ctoks.len() < ptoks.len() || ctoks[..ptoks.len()] != ptoks[..] {
+        return false;
+    }
+    // Argumen ekstra dibatasi: hanya flag pendek aman dan path relatif
+    // di dalam workspace. Path absolut/naik folder/flag berbahaya
+    // (menulis/mengeksekusi) tidak pernah lolos allowlist.
+    for arg in &ctoks[ptoks.len()..] {
+        if arg.starts_with("--") {
+            if !matches!(
+                *arg,
+                "--help"
+                    | "--version"
+                    | "--porcelain"
+                    | "--staged"
+                    | "--cached"
+                    | "--stat"
+                    | "--short"
+                    | "--branch"
+                    | "--oneline"
+            ) {
+                return false;
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            // flag gabungan huruf saja, tanpa huruf eksekusi/tulis umum
+            if !arg[1..].chars().all(|c| c.is_ascii_alphabetic()) {
+                return false;
+            }
+            if arg[1..]
+                .chars()
+                .any(|c| matches!(c, 'o' | 'e' | 'x' | 'f' | 'i' | 'w'))
+                && ptoks[0] != "ls"
+            {
+                // -o output, -e exec, -x extract, -f force/file, -i inplace, -w write
+                // ls -la tetap boleh; perintah lain konservatif.
+                if !(ptoks[0] == "git" && matches!(*arg, "-b")) {
+                    return false;
+                }
+            }
+        } else {
+            if arg.starts_with('/') || arg.split('/').any(|c| c == "..") || arg.contains('=') {
+                return false;
+            }
         }
     }
-    // tidak ada metakarakter shell di perintah utuh
-    !command
-        .chars()
-        .any(|c| matches!(c, ';' | '&' | '|' | '>' | '<' | '`' | '\n'))
-        && !command.contains("$(")
+    true
 }
 
 fn scrubbed_env(cmd: &mut Command) {
@@ -2026,6 +2154,13 @@ pub(crate) fn run_capped(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
+                if crate::agent::interrupt_requested() {
+                    kill_group(pid, "TERM");
+                    std::thread::sleep(Duration::from_millis(200));
+                    kill_group(pid, "KILL");
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
                 if Instant::now() >= deadline {
                     timed_out = true;
                     kill_group(pid, "TERM");
@@ -2150,7 +2285,8 @@ fn tool_bash(
             .map(|p| bash_allow_matches(p, &command))
             .unwrap_or(false)
     });
-    if (destructive || outward) && !allowlisted {
+    if (destructive || outward || analysis.needs_prompt) && !(allowlisted && !analysis.needs_prompt)
+    {
         let risk = "tinggi";
         let hash = util::sha256_hex(format!("bash:{}", command).as_bytes());
         let summary = format!(
@@ -2159,6 +2295,8 @@ fn tool_bash(
                 "kirim keluar"
             } else if destructive {
                 "destruktif"
+            } else if analysis.needs_prompt {
+                analysis.prompt_reason
             } else {
                 "mutasi"
             },
@@ -3306,6 +3444,18 @@ fn tool_git(
             "working tree bersih",
         ),
         "git_diff" => {
+            let hash = util::sha256_hex(format!("git_diff:{}", args).as_bytes());
+            if !approve(
+                "git diff (isi perubahan dapat memuat rahasia)",
+                "sedang",
+                &hash,
+            ) {
+                return err(
+                    ctx,
+                    "TOOL_APPROVAL_DENIED",
+                    "persetujuan git diff ditolak user",
+                );
+            }
             let mut a: Vec<String> = vec!["diff".into()];
             if barg(args, "staged", false) {
                 a.push("--staged".into());
@@ -3934,7 +4084,13 @@ fn dispatch(
             let paths = Paths {
                 home: ctx.home.clone(),
             };
-            crate::browser::browser_tool(cfg, &paths, args, approve)
+            crate::browser::browser_tool_owner(
+                cfg,
+                &paths,
+                args,
+                approve,
+                &format!("{}:{}", ctx.channel, ctx.session_id),
+            )
         }
         "delegate" => {
             if !cfg.features.subagents {
@@ -4022,10 +4178,11 @@ fn dispatch(
                 return err(ctx, "TOOL_MEMORY_EMPTY_QUERY", "query memori kosong");
             }
             ToolResult::ok(
-                serde_json::to_string_pretty(&crate::memory::search(
+                serde_json::to_string_pretty(&crate::memory::search_scoped(
                     db,
                     q,
                     iarg(args, "limit", 10).clamp(1, 100) as usize,
+                    &ctx.agent_name,
                 ))
                 .unwrap_or_default(),
             )
@@ -4098,12 +4255,32 @@ fn dispatch(
             if ctx.permission_mode == "read-only" {
                 return err(ctx, "TOOL_READ_ONLY", "mode read-only: cron_add ditolak");
             }
+            let prompt = {
+                let p = sarg(args, "prompt");
+                if p.is_empty() {
+                    sarg(args, "goal")
+                } else {
+                    p
+                }
+            };
+            if prompt.trim().is_empty() {
+                return err(
+                    ctx,
+                    "TOOL_CRON_EMPTY_PROMPT",
+                    "cron_add butuh prompt (sesuai skema)",
+                );
+            }
+            let kind = match sarg(args, "kind") {
+                "shell" => "shell",
+                "heartbeat" => "heartbeat",
+                _ => "task",
+            };
             match crate::scheduler::add_cron(
                 db,
                 sarg(args, "name"),
                 sarg(args, "schedule"),
-                "task",
-                &json!({"goal": sarg(args, "goal")}),
+                kind,
+                &json!({"goal": prompt, "prompt": prompt}),
                 "coalesce",
             ) {
                 Ok(id) => ToolResult::ok(format!("cron ditambah: {}", id)),
@@ -4317,11 +4494,9 @@ mod tests {
         for c in [
             "ls -la",
             "git status",
-            "git diff --stat",
-            "grep -rn TODO src/",
+            "grep TODO src/main.rs",
             "cat README.md",
             "head -20 src/main.rs",
-            "find . -name '*.rs'",
             "echo halo",
             "cargo --version",
             "python3 --version",
@@ -4341,6 +4516,18 @@ mod tests {
         ] {
             assert!(bash_deny_reason(c).is_some(), "harus ditolak: {}", c);
         }
+        assert!(
+            analyze_bash("git diff --stat").needs_prompt,
+            "git diff wajib prompt"
+        );
+        assert!(
+            analyze_bash("grep -rn TODO src/").needs_prompt,
+            "sweep rekursif wajib prompt"
+        );
+        assert!(
+            analyze_bash("find . -name '*.rs'").needs_prompt,
+            "find sweep wajib prompt"
+        );
         assert!(analyze_bash("find . -type f -exec cat {} +").destructive);
         assert!(analyze_bash("cp -r ~/.nekoagent /tmp/x").destructive);
         assert!(!analyze_bash("cat $FILE").read_only_safe);

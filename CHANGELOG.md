@@ -3,6 +3,48 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.4.0] - 2026-12-19
+
+### Ditambah
+
+- `/over` di chat dan Telegram: tanpa minta izin selama aktif,
+  `/over off` mematikan, penanda di statusline dan `/status`.
+  Keadaan sesi saja di memori, tidak permanen.
+- TUI full-screen alternate screen Header D: garis atas NEKO AGENT,
+  area chat scroll, prompt di atas statusline dipisah garis,
+  berwarna, NO_COLOR dihormati, keluar riwayat shell kembali.
+- `/session` daftar sesi dan `/session <awalan-id>` pindah sesi.
+- Learning aktif dari chat: "pelajari itu", "pahami itu", "ingat
+  cara ini", "jadikan skill" dan sejenisnya, plus `/learn`.
+  Refleksi diantre saat itu juga, promosi hanya bila eval lulus
+  dan skill baru tetap masuk review manusia.
+
+### Diperbaiki
+
+- candidate_code tidak lagi mengeksekusi patch, cargo, atau binary
+  otomatis; salinan mengecualikan secret dan database, hasilnya
+  proposal menunggu persetujuan manusia.
+- Memory forget kosong ditolak dan hapus massal butuh konfirmasi;
+  memory core terkunci dari tulisan model dan search berscope owner.
+- Restore lewat staging dengan rollback, menghapus always-approval
+  dan WAL/SHM lama. Backup membawa SOUL.md, USER.md, MEMORY.md.
+- Bash expansion, sweep, glob, dan git diff wajib prompt kecuali
+  /over; allowlist bash membatasi argumen.
+- Browser handoff hanya dilanjutkan manusia (`/browser resume`),
+  snapshot tidak memuat password, sesi browser per owner, Obscura
+  mengirim token dan mem-pin host CDP.
+- Interrupt per task memutus streaming provider per chunk dan bash;
+  /stop Telegram tidak lagi global. Cron add skema dan dispatch sama.
+- Setup satu jalur input sehingga paste tidak menggantung; model
+  tersimpan dipisahkan dari terbukti jalan di setup dan /model.
+- Wrap kata utuh, clip sadar ANSI, escape teks eksternal dan nama
+  model disaring, redaksi passphrase dan goal, prompt patch hasil
+  learning dimuat, goal tidak dobel, compaction ber-watermark.
+- Skill baru masuk review, MCP revocation dan unfreeze manual,
+  scheduler lease renewal, gateway flock singleton, doctor/status/
+  logs jujur, dashboard settings bisa mematikan heartbeat/learning
+  dan metrics menghitung tugas completed.
+
 ## [1.3.0] - 2026-12-19
 
 ### Diperbaiki

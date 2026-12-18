@@ -983,6 +983,72 @@ fn claim_cron(
         ],
     )
 }
+/// Perpanjang lease claim job yang masih jalan: hanya pemilik claim
+/// (claimed_ms persis) yang bisa memperbarui, claim basi tidak bisa.
+pub fn renew_claim(db: &Db, table: &str, id: &str, claimed_ms: i64, now: i64) -> bool {
+    if !matches!(table, "cron_jobs" | "queue") {
+        return false;
+    }
+    let conn = db.lock().unwrap();
+    conn.execute(
+        &format!(
+            "UPDATE {} SET claimed_ms=?1 WHERE id=?2 AND status='running' AND claimed_ms=?3",
+            table
+        ),
+        params![now, id, claimed_ms],
+    )
+    .map(|n| n == 1)
+    .unwrap_or(false)
+}
+/// Thread perpanjang lease selama job jalan (cron/queue/power), supaya
+/// job panjang tidak dianggap basi dan diduplikasi tick lain.
+pub struct LeaseRenewer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl LeaseRenewer {
+    pub fn start(db: Db, table: &'static str, id: String, claimed_ms: i64) -> LeaseRenewer {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut claimed = claimed_ms;
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                if stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let now = util::now_ms();
+                if renew_claim(&db, table, &id, claimed, now) {
+                    claimed = now;
+                } else {
+                    break;
+                }
+            }
+        });
+        LeaseRenewer {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+impl Drop for LeaseRenewer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Tidak join: thread tidur maks 60 dtk lalu berhenti sendiri;
+        // join di sini akan menahan tick.
+        let _ = self.handle.take();
+    }
+}
+/// Perpanjang power lease yang masih dipegang (count>0).
+pub fn power_lease_renew() -> bool {
+    let mut lease = read_lease();
+    if lease["count"].as_i64().unwrap_or(0) <= 0 {
+        return false;
+    }
+    lease["expires_ms"] = json!(util::now_ms() + 30 * 60_000);
+    write_lease(&lease);
+    true
+}
 fn finish_cron(db: &Db, id: &str, status: &str) {
     let conn = db.lock().unwrap();
     if let Err(e) = conn.execute(
@@ -1041,6 +1107,7 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
         "cron_claim_lost": [], "queue_ran": [], "queue_claim_lost": [],
         "heartbeat": null, "retention": null, "consolidation": null,
         "boot_watchdog": null, "update_check": null});
+    power_lease_renew();
     recover_stale_claims(db, now);
     // Learning latar: hanya saat idle/charging (gerbang di learning).
     summary["learning"] = crate::learning::process_queued_reflections(cfg, secrets, db, paths, 3);
@@ -1158,6 +1225,7 @@ pub fn tick(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths) -> Value {
                     break;
                 }
                 let _lease = power_lease_acquire(cfg, &format!("cron:{}", name));
+                let _renewer = LeaseRenewer::start(db.clone(), "cron_jobs", id.clone(), now);
                 let (ok, out) = execute_job(cfg, secrets, db, paths, &kind, &payload, "cron");
                 power_lease_release(cfg, &format!("cron:{}", name));
                 last_ok = ok;

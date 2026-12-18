@@ -146,23 +146,110 @@ pub fn char_width(c: char) -> usize {
         1
     }
 }
-pub fn visible_len(s: &str) -> usize {
-    let mut n = 0;
-    let mut esc = false;
-    for c in s.chars() {
-        if esc {
-            if c == 'm' {
-                esc = false;
+/// Saring teks eksternal (provider/web/model): buang escape ANSI/OSC dan
+/// karakter kontrol selain tab/newline, supaya teks luar tidak bisa
+/// menggerakkan kursor, membuka hyperlink OSC-8, atau membersihkan layar.
+pub fn sanitize_external(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for n in chars.by_ref() {
+                        if n == '\x07' || (prev == '\x1b' && n == '\\') {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
             continue;
         }
+        if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+pub fn visible_len(s: &str) -> usize {
+    sanitize_external(s).chars().map(char_width).sum()
+}
+/// Potong ke lebar tampil maksimum, sadar ANSI: escape tidak dihitung,
+/// tidak terpotong di tengah, dan reset ditambah bila ada warna terbuka.
+pub fn clip_ansi(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if visible_len(s) <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut chars = s.chars().peekable();
+    let mut colored = false;
+    while let Some(c) = chars.next() {
         if c == '\x1b' {
-            esc = true;
+            let mut seq = String::from(c);
+            match chars.peek() {
+                Some('[') => {
+                    seq.push(chars.next().unwrap());
+                    for n in chars.by_ref() {
+                        seq.push(n);
+                        if ('\x40'..='\x7e').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    seq.push(chars.next().unwrap());
+                    let mut prev = '\0';
+                    for n in chars.by_ref() {
+                        seq.push(n);
+                        if n == '\x07' || (prev == '\x1b' && n == '\\') {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                Some(_) => seq.push(chars.next().unwrap()),
+                None => {}
+            }
+            if seq.ends_with('m') && seq != "\x1b[0m" {
+                colored = true;
+            }
+            if seq == "\x1b[0m" {
+                colored = false;
+            }
+            out.push_str(&seq);
             continue;
         }
-        n += char_width(c);
+        let w = char_width(c);
+        if used + w > max.saturating_sub(1) {
+            break;
+        }
+        used += w;
+        out.push(c);
     }
-    n
+    out.push('…');
+    if colored {
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 pub fn ellipsize(s: &str, max: usize) -> String {
     if max == 0 {
@@ -170,6 +257,9 @@ pub fn ellipsize(s: &str, max: usize) -> String {
     }
     if visible_len(s) <= max {
         return s.to_string();
+    }
+    if s.contains('\x1b') {
+        return clip_ansi(s, max);
     }
     if max == 1 {
         return "…".into();
@@ -199,7 +289,9 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 }
 
 pub fn wrap(s: &str, width: usize, indent: &str) -> String {
-    // Lebar sempit (<30) dihormati persis: tidak ada lantai 10 yang meluber.
+    // Kata utuh: kata tidak pernah dipecah di tengah. Kata yang lebih
+    // panjang dari lebar baris menempati barisnya sendiri utuh (meluber
+    // jujur) daripada terpotong jadi fragmen tak terbaca.
     let avail = width.saturating_sub(visible_len(indent)).max(1);
     let mut lines = Vec::new();
     for para in s.lines() {
@@ -210,52 +302,18 @@ pub fn wrap(s: &str, width: usize, indent: &str) -> String {
         let mut cur = String::new();
         let mut cur_w = 0usize;
         for word in para.split_whitespace() {
-            let mut rest = word;
-            loop {
-                let sep = if cur.is_empty() { 0 } else { 1 };
-                let room = avail.saturating_sub(cur_w + sep);
-                if visible_len(rest) <= room {
-                    if sep == 1 {
-                        cur.push(' ');
-                        cur_w += 1;
-                    }
-                    cur.push_str(rest);
-                    cur_w += visible_len(rest);
-                    break;
-                }
-                if room == 0 {
-                    lines.push(format!("{}{}", indent, cur));
-                    cur = String::new();
-                    cur_w = 0;
-                    continue;
-                }
-                // Kata lebih panjang dari sisa baris: pecah di batas lebar.
-                if sep == 1 {
-                    cur.push(' ');
-                }
-                let mut taken = String::new();
-                let mut taken_w = 0;
-                for c in rest.chars() {
-                    if taken_w + char_width(c) > room {
-                        break;
-                    }
-                    taken_w += char_width(c);
-                    taken.push(c);
-                }
-                if taken.is_empty() {
-                    // Satu karakter lebar-2 di ruang 1: taruh apa adanya
-                    // di baris sendiri daripada loop tak berujung.
-                    let c = rest.chars().next().unwrap();
-                    taken.push(c);
-                }
-                cur.push_str(&taken);
+            let ww = visible_len(word);
+            if cur.is_empty() {
+                cur = word.to_string();
+                cur_w = ww;
+            } else if cur_w + 1 + ww <= avail {
+                cur.push(' ');
+                cur.push_str(word);
+                cur_w += 1 + ww;
+            } else {
                 lines.push(format!("{}{}", indent, cur));
-                cur = String::new();
-                cur_w = 0;
-                rest = &rest[taken.len()..];
-                if rest.is_empty() {
-                    break;
-                }
+                cur = word.to_string();
+                cur_w = ww;
             }
         }
         if !cur.is_empty() {
@@ -405,11 +463,11 @@ pub fn display_model(profile: &str, model: &str) -> String {
             .and_then(|r| r.strip_prefix('/'))
         {
             if !rest.is_empty() {
-                return rest.to_string();
+                return sanitize_external(rest);
             }
         }
     }
-    model.to_string()
+    sanitize_external(model)
 }
 
 /// Buang ikon status di awal pesan (✗ ⚠ ✓ ○ ● ›) supaya pemberitahuan
@@ -728,65 +786,28 @@ impl MarkdownStream {
     }
     /// Cetak kata-kata dengan wrap sesuai kolom berjalan.
     fn emit_words(&mut self, text: &str) -> String {
-        let clean: String = text
-            .chars()
-            .filter(|c| *c == '\t' || !c.is_control())
-            .collect();
+        let clean = sanitize_external(text);
         let plain = clean.replace("**", "").replace('`', "");
         let mut out = String::new();
         for word in plain.split_whitespace() {
-            let mut rest = word;
-            loop {
-                let sep = if self.col > 0 { 1 } else { 0 };
-                let avail = self.width.saturating_sub(self.col + sep);
-                if visible_len(rest) <= avail {
-                    if sep == 1 {
-                        out.push(' ');
-                        self.col += 1;
-                    }
-                    out.push_str(rest);
-                    self.col += visible_len(rest);
-                    break;
-                }
-                if avail >= 1 {
-                    // Kata panjang dipecah di batas lebar.
-                    if sep == 1 {
-                        out.push(' ');
-                        self.col += 1;
-                    }
-                    let mut taken = String::new();
-                    let mut wsum = 0;
-                    for c in rest.chars() {
-                        if wsum + char_width(c) > avail {
-                            break;
-                        }
-                        wsum += char_width(c);
-                        taken.push(c);
-                    }
-                    if taken.is_empty() {
-                        // Karakter lebar-2 di ruang 1: paksa satu karakter.
-                        taken.push(rest.chars().next().unwrap());
-                    }
-                    out.push_str(&taken);
-                    out.push('\n');
-                    self.col = 0;
-                    rest = &rest[taken.len()..];
-                    if rest.is_empty() {
-                        break;
-                    }
-                } else {
-                    out.push('\n');
-                    self.col = 0;
-                }
+            let ww = visible_len(word);
+            if self.col == 0 {
+                out.push_str(word);
+                self.col = ww;
+            } else if self.col + 1 + ww <= self.width {
+                out.push(' ');
+                out.push_str(word);
+                self.col += 1 + ww;
+            } else {
+                out.push('\n');
+                out.push_str(word);
+                self.col = ww;
             }
         }
         out
     }
     fn render_line(&mut self, line: &str) -> String {
-        let clean: String = line
-            .chars()
-            .filter(|c| *c == '\t' || !c.is_control())
-            .collect();
+        let clean = sanitize_external(line);
         let line = clean.as_str();
         let t = line.trim_start();
         if t.starts_with("```") {
@@ -916,6 +937,10 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/memory",
     "/cron",
     "/permissions",
+    "/over",
+    "/session",
+    "/learn",
+    "/browser",
     "/exit",
 ];
 pub fn complete_slash(input: &str) -> Option<String> {
@@ -948,6 +973,7 @@ pub fn complete_slash(input: &str) -> Option<String> {
 pub struct LineEditor {
     pub history: Vec<String>,
     ctrl_c_armed: bool,
+    pub alt_screen: bool,
 }
 
 /// Aksi Ctrl-C di editor: pertama membatalkan baris / mengosongkan,
@@ -997,6 +1023,7 @@ impl LineEditor {
         LineEditor {
             history,
             ctrl_c_armed: false,
+            alt_screen: false,
         }
     }
     fn save_history(&self) {
@@ -1030,7 +1057,9 @@ impl LineEditor {
                 Err(_) => None,
             };
         }
-        println!();
+        if !self.alt_screen {
+            println!();
+        }
         self.read_raw(prompt_str)
     }
     fn read_raw(&mut self, prompt_str: &str) -> Option<String> {
@@ -1358,7 +1387,7 @@ pub fn restore_terminal() {
     unsafe {
         if libc::isatty(1) == 1 {
             // Matikan bracketed paste + baris baru bersih.
-            let msg = b"\x1b[?2004l\r\n";
+            let msg = b"\x1b[?2004l\x1b[r\x1b[?1049l\r\n";
             libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len());
         }
     }
@@ -1382,29 +1411,49 @@ fn blank_termios() -> Termios {
 /// ISIG tetap nyala, Ctrl-C tetap menginterupsi.
 pub struct NoEchoGuard {
     orig: Option<Termios>,
+    keep_queue: bool,
 }
 impl NoEchoGuard {
     pub fn enter() -> NoEchoGuard {
+        Self::enter_inner(false)
+    }
+    /// Setup: antrean paste TIDAK dibuang, baris berikutnya yang sudah
+    /// ter-paste tetap terbaca jalur input yang sama.
+    pub fn enter_keep_queue() -> NoEchoGuard {
+        Self::enter_inner(true)
+    }
+    fn enter_inner(keep_queue: bool) -> NoEchoGuard {
         if !std::io::stdin().is_terminal() {
-            return NoEchoGuard { orig: None };
+            return NoEchoGuard {
+                orig: None,
+                keep_queue,
+            };
         }
         let mut orig = blank_termios();
         if unsafe { tcgetattr(0, &mut orig) } != 0 {
-            return NoEchoGuard { orig: None };
+            return NoEchoGuard {
+                orig: None,
+                keep_queue,
+            };
         }
         term_register(&orig);
         let mut quiet = orig;
         quiet.c_lflag &= !0x0008; // ECHO mati, ICANON + ISIG tetap
         unsafe { tcsetattr(0, 0, &quiet) };
-        NoEchoGuard { orig: Some(orig) }
+        NoEchoGuard {
+            orig: Some(orig),
+            keep_queue,
+        }
     }
 }
 impl Drop for NoEchoGuard {
     fn drop(&mut self) {
         if let Some(orig) = self.orig {
-            // Buang ketikan yang mengantre selama operasi blocking.
             unsafe {
-                tcflush(0, 0); // TCIFLUSH
+                if !self.keep_queue {
+                    // Buang ketikan yang mengantre selama operasi blocking.
+                    tcflush(0, 0); // TCIFLUSH
+                }
                 tcsetattr(0, 0, &orig);
             }
             term_unregister();
@@ -1647,7 +1696,7 @@ pub fn fetch_models(
 ) -> Result<Vec<String>, crate::types::ProviderError> {
     let cfg = model_fetch_cfg(p);
     let fetched = {
-        let _quiet = NoEchoGuard::enter();
+        let _quiet = NoEchoGuard::enter_keep_queue();
         let spinner = Spinner::start("mengambil daftar model");
         let r = crate::provider::list_models(&cfg, api_key, &[]);
         drop(spinner);
@@ -1690,10 +1739,7 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
         }
         print!("Pilih model utama: ");
         let _ = std::io::stdout().flush();
-        let mut s = String::new();
-        if std::io::stdin().read_line(&mut s).is_err() {
-            return None;
-        }
+        let s = read_line_unbuffered()?;
         let v = s.trim();
         if v.is_empty() {
             return if current.is_empty() {
@@ -1797,6 +1843,250 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
             }
             Key::Unknown => {}
             _ => {}
+        }
+    }
+}
+
+/// Baca satu baris dari reader apa adanya (byte demi byte, tanpa buffer
+/// userspace yang menelan paste): paste multi-baris terbaca berurutan
+/// oleh jalur yang sama, tidak menggantung menunggu input baru.
+pub fn read_line_from(r: &mut impl Read) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                buf.push(b[0]);
+            }
+            Err(_) => {
+                if buf.is_empty() {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    Some(
+        String::from_utf8_lossy(&buf)
+            .trim_end_matches('\r')
+            .to_string(),
+    )
+}
+/// Satu jalur input interaktif: fd stdin langsung tanpa BufReader.
+/// Setup, picker, approval, dan editor semua membaca dari fd yang sama
+/// tanpa buffer tersembunyi yang menelan paste satu sama lain.
+pub fn read_line_unbuffered() -> Option<String> {
+    let mut f = stdin_unbuffered();
+    read_line_from(&mut f)
+}
+
+pub fn term_size() -> (usize, usize) {
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
+        let mut ws = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            return (ws.ws_col as usize, ws.ws_row as usize);
+        }
+    }
+    (term_width(), 24)
+}
+
+/// Statusline Header D (acuan design/header-D-statusline.png): dua baris
+/// di bawah prompt. Baris 1: NEKO vX.Y.Z pink + model cyan. Baris 2:
+/// mode · sesi · baterai · token · penanda /over amber bila aktif.
+/// NO_COLOR/non-TTY: tanpa escape. Lebar sempit: dipotong per baris.
+#[allow(clippy::too_many_arguments)]
+pub fn statusline(
+    version: &str,
+    model: &str,
+    gateway_mode: &str,
+    battery: Option<u32>,
+    session: &str,
+    tokens: Option<u64>,
+    over: bool,
+    width: usize,
+) -> String {
+    let w = width.max(10);
+    let mode_id = match gateway_mode {
+        "reliable" => "Andal",
+        "battery_saver" => "Hemat",
+        _ => "Campuran",
+    };
+    let model = sanitize_external(model);
+    let left = format!("NEKO v{}", version);
+    let line1_plain = if visible_len(&left) + 2 + visible_len(&model) <= w {
+        format!("{}  {}", left, model)
+    } else {
+        ellipsize(&format!("{}  {}", left, model), w)
+    };
+    let line1 = if color_enabled() {
+        // warnai NEKO+versi pink, model cyan, sisanya apa adanya
+        let t = theme();
+        match line1_plain.split_once("  ") {
+            Some((a, b)) => format!(
+                "{}  {}",
+                rgb(t.primary, a, true),
+                rgb(t.secondary, b, false)
+            ),
+            None => rgb(t.primary, &line1_plain, true),
+        }
+    } else {
+        line1_plain
+    };
+    let mut parts = vec![mode_id.to_string(), sanitize_external(session)];
+    if let Some(b) = battery {
+        parts.push(format!("{}%", b));
+    }
+    if let Some(tk) = tokens {
+        parts.push(if tk >= 1000 {
+            format!("{}k tok", tk / 1000)
+        } else {
+            format!("{} tok", tk)
+        });
+    }
+    if over {
+        parts.push("/over".to_string());
+    }
+    let mut line2_plain = parts.join(" · ");
+    if visible_len(&line2_plain) > w {
+        // /over tidak boleh hilang terpotong: dahulukan penanda itu.
+        if over {
+            let base = ellipsize(
+                &parts[..parts.len() - 1].join(" · "),
+                w.saturating_sub(8).max(1),
+            );
+            line2_plain = format!("{} · /over", base.trim_end_matches('…'));
+            if visible_len(&line2_plain) > w {
+                line2_plain = ellipsize(&line2_plain, w);
+            }
+        } else {
+            line2_plain = ellipsize(&line2_plain, w);
+        }
+    }
+    let line2 = if color_enabled() {
+        if over {
+            match line2_plain.rsplit_once("/over") {
+                Some((a, b)) => format!("{}{}{}", gray(a), amber("/over"), b),
+                None => gray(&line2_plain),
+            }
+        } else {
+            gray(&line2_plain)
+        }
+    } else {
+        line2_plain
+    };
+    format!("{}\n{}", line1, line2)
+}
+
+/// Masuk TUI full-screen: alternate screen (riwayat shell utuh, kembali
+/// saat keluar), garis atas penanda NEKO AGENT, area scroll chat di
+/// tengah (baris 2..rows-4), garis pemisah + prompt + statusline 2 baris
+/// tetap di bawah. rows minimal 8 agar geometri masuk akal.
+pub fn alt_screen_enter(rows: usize) -> String {
+    let rows = rows.max(8);
+    let w = term_width();
+    let title = " NEKO AGENT ";
+    let dashes = w.saturating_sub(visible_len(title) + 2);
+    let top = format!("──{}{}", title, "─".repeat(dashes));
+    format!(
+        "\x1b[?1049h\x1b[2J\x1b[H{}\x1b[2;{}r\x1b[2;1H",
+        gray(&ellipsize(&top, w)),
+        rows - 4
+    )
+}
+pub fn alt_screen_exit() -> String {
+    // reset scroll region, keluar alternate screen: riwayat shell kembali
+    "\x1b[r\x1b[?1049l".to_string()
+}
+/// Gambar ulang prompt + statusline di baris tetap bawah, lalu kembalikan
+/// kursor ke area scroll chat (baris terakhirnya).
+pub fn draw_prompt_statusline(rows: usize, prompt_str: &str, status: &str) -> String {
+    let rows = rows.max(8);
+    let w = term_width();
+    let sep = gray(&"─".repeat(w.min(100)));
+    let mut sl = status.lines();
+    let s1 = sl.next().unwrap_or("");
+    let s2 = sl.next().unwrap_or("");
+    format!(
+        "\x1b7\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b8",
+        rows - 3,
+        sep,
+        rows - 2,
+        prompt_str,
+        rows - 1,
+        s1,
+        rows,
+        s2
+    )
+}
+pub struct AltScreen {
+    active: bool,
+}
+impl AltScreen {
+    pub fn enter() -> AltScreen {
+        if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+            let (_, rows) = term_size();
+            if rows >= 8 {
+                print!("{}", alt_screen_enter(rows));
+                let _ = std::io::stdout().flush();
+                return AltScreen { active: true };
+            }
+        }
+        AltScreen { active: false }
+    }
+    pub fn active(&self) -> bool {
+        self.active
+    }
+    /// Kursor ke baris prompt tetap (di atas statusline, dipisah garis).
+    pub fn goto_prompt(&self) {
+        if self.active {
+            let (_, rows) = term_size();
+            print!("\x1b[{};1H\x1b[K", rows.max(8) - 2);
+            let _ = std::io::stdout().flush();
+        }
+    }
+    /// Kursor kembali ke dasar area scroll chat.
+    pub fn goto_scroll_bottom(&self) {
+        if self.active {
+            let (_, rows) = term_size();
+            print!("\x1b[{};1H", rows.max(8) - 4);
+            let _ = std::io::stdout().flush();
+        }
+    }
+    pub fn draw(&self, prompt_str: &str, status: &str) {
+        if self.active {
+            let (_, rows) = term_size();
+            print!("{}", draw_prompt_statusline(rows, prompt_str, status));
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+impl Drop for AltScreen {
+    fn drop(&mut self) {
+        if self.active {
+            print!("{}", alt_screen_exit());
+            let _ = std::io::stdout().flush();
         }
     }
 }

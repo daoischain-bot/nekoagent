@@ -249,15 +249,15 @@ pub fn discover(paths: &Paths, db: &Db) -> Vec<Value> {
                 None => {
                     if let Err(e) = conn.execute(
                         "INSERT INTO skills(name,path,hash,version,trigger_desc,permissions,status,updated_ms) \
-                         VALUES(?1,?2,?3,1,?4,?5,'active',?6)",
+                         VALUES(?1,?2,?3,1,?4,?5,'review',?6)",
                         params![meta.name, dir.to_string_lossy(), hash, meta.trigger, meta.permissions, now]) {
                         log_err("SKILL_PIN_FAILED", format!("gagal mem-pin skill {}", meta.name), e.to_string());
                     }
-                    log_info(
-                        "SKILL_DISCOVERED",
-                        format!("skill baru ter-pin: {}", meta.name),
+                    log_warn(
+                        "SKILL_REVIEW",
+                        format!("skill baru {} masuk review; belum dipercaya sampai disetujui (neko skills approve {})", meta.name, meta.name),
                     );
-                    ("active".to_string(), 1i64, hash.clone())
+                    ("review".to_string(), 1i64, hash.clone())
                 }
                 Some((pinned_hash, version, status)) if pinned_hash != hash => {
                     // Instructions changed outside the patch/promotion path.
@@ -363,9 +363,8 @@ pub fn load_verified(paths: &Paths, db: &Db, name: &str) -> Result<String, Strin
         }
         None => {
             discover(paths, db);
-            let r = load(paths, name);
-            record_use(db, name, r.is_ok());
-            r
+            record_use(db, name, false);
+            Err(format!("skill {} baru ditemukan dan masuk review; setujui dulu dengan `neko skills approve {}`", name, name))
         }
     }
 }
@@ -516,11 +515,48 @@ pub fn promote_draft(paths: &Paths, db: &Db, name: &str) -> Result<String, Strin
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// Nama file/folder yang tidak pernah ikut salinan candidate/backup
+/// skill: secret, DB (+WAL/SHM), VCS, artefak build, profil browser.
+pub fn copy_excluded(name: &str) -> bool {
+    let n = name.to_lowercase();
+    matches!(
+        n.as_str(),
+        "target"
+            | ".git"
+            | "browser-profiles"
+            | "logs"
+            | "snapshots"
+            | "secrets.toml"
+            | "secrets.restored.toml"
+            | ".env"
+            | "credentials"
+            | "credentials.toml"
+            | "state.sqlite"
+            | "state.sqlite-wal"
+            | "state.sqlite-shm"
+            | "gateway.pid"
+            | "gateway.lock"
+            | "gateway.sock"
+    ) || n.ends_with(".sqlite")
+        || n.ends_with(".sqlite-wal")
+        || n.ends_with(".sqlite-shm")
+        || n.ends_with(".db")
+        || n.ends_with(".key")
+        || n.ends_with(".pem")
+        || n.starts_with("secret")
+        || n.starts_with(".env.")
+}
 pub fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
     util::ensure_dir(dst).map_err(|e| e.to_string())?;
     let rd = std::fs::read_dir(src).map_err(|e| e.to_string())?;
     for e in rd.flatten() {
+        if copy_excluded(&e.file_name().to_string_lossy()) {
+            continue;
+        }
         let p = e.path();
+        if p.is_symlink() {
+            continue;
+        }
         let target = dst.join(e.file_name());
         if p.is_dir() {
             copy_dir(&p, &target)?;
@@ -529,6 +565,39 @@ pub fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+/// Setujui skill status review secara eksplisit (manusia): pin hash
+/// sekarang dan aktifkan. Satu-satunya jalan review -> active.
+pub fn approve_review(paths: &Paths, db: &Db, name: &str) -> Result<String, String> {
+    if !valid_name(name) {
+        return Err(format!("nama skill tidak valid: {}", name));
+    }
+    let dir = paths.skills().join(name);
+    if !dir.join("SKILL.md").is_file() {
+        // Draft hasil learning: persetujuan manusia mempromosikannya.
+        if paths
+            .skills()
+            .join(".draft")
+            .join(name)
+            .join("SKILL.md")
+            .is_file()
+        {
+            return promote_draft(paths, db, name);
+        }
+        return Err(format!("skill {} tidak ditemukan", name));
+    }
+    let hash = hash_folder(&dir);
+    let conn = db.lock().unwrap();
+    conn.execute(
+        "INSERT INTO skills(name,path,hash,version,status,updated_ms) VALUES(?1,?2,?3,1,'active',?4) \
+         ON CONFLICT(name) DO UPDATE SET path=?2, hash=?3, status='active', updated_ms=?4",
+        params![name, dir.to_string_lossy(), hash, util::now_ms()],
+    ).map_err(|e| e.to_string())?;
+    log_info(
+        "SKILL_REVIEW_APPROVED",
+        format!("skill {} disetujui manusia, hash ter-pin", name),
+    );
+    Ok(hash)
 }
 
 fn diff_summary(old: &str, new: &str) -> Value {
@@ -1179,6 +1248,13 @@ mod tests {
             "---\nname: cek-cuaca\ndescription: cek cuaca\ntrigger: cuaca hari ini\npermissions: workspace\n---\n\nGunakan web_fetch.\n").unwrap();
         let found = discover(&paths, &db);
         assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0]["status"], "review",
+            "skill baru masuk review manusia"
+        );
+        assert!(load_verified(&paths, &db, "cek-cuaca").is_err());
+        approve_review(&paths, &db, "cek-cuaca").unwrap();
+        let found = discover(&paths, &db);
         assert_eq!(found[0]["status"], "active");
         assert_eq!(found[0]["hash"], found[0]["pinned_hash"]);
         // Tamper with instructions outside patch path -> review + load blocked.

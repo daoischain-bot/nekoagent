@@ -7,7 +7,7 @@
 //!   --provider-key-env NAMA_ENV   (nilai env disalin ke secrets.toml)
 //!   --telegram-token-env NAMA_ENV --allowlist 123,456
 use serde_json::{json, Value};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 
 use crate::config::{save_config, Config, Paths, ProviderCfg, Secrets};
 use crate::log::LogRecord;
@@ -103,15 +103,11 @@ fn mark(cfg: &mut Config, step: &str, state: &str) {
 
 // ---------- input helpers ----------
 struct Input {
-    stdin: std::io::Stdin,
     eof: bool,
 }
 impl Input {
     fn new() -> Self {
-        Input {
-            stdin: std::io::stdin(),
-            eof: false,
-        }
+        Input { eof: false }
     }
     fn line(&mut self, prompt: &str) -> String {
         if self.eof {
@@ -119,19 +115,12 @@ impl Input {
         }
         print!("{}", prompt);
         let _ = std::io::stdout().flush();
-        let mut s = String::new();
-        match self.stdin.lock().read_line(&mut s) {
-            Ok(0) => {
-                self.eof = true;
-                String::new()
-            }
-            Ok(_) => s.trim().to_string(),
-            Err(e) => {
-                log_err(
-                    "SETUP_STDIN_FAILED",
-                    "gagal membaca input setup",
-                    e.to_string(),
-                );
+        // Satu jalur paste: fd stdin langsung tanpa buffer userspace,
+        // sama dengan picker model. Paste multi-baris terbaca berurutan,
+        // tidak ditelan buffer lalu menggantung di langkah berikut.
+        match crate::ui::read_line_unbuffered() {
+            Some(s) => s.trim().to_string(),
+            None => {
                 self.eof = true;
                 String::new()
             }
@@ -233,7 +222,7 @@ fn step_provider(
     let mut probe_ok = false;
     if let Ok(db) = crate::store::open_existing(&paths.db()) {
         let report = {
-            let _quiet = crate::ui::NoEchoGuard::enter();
+            let _quiet = crate::ui::NoEchoGuard::enter_keep_queue();
             let spinner = crate::ui::Spinner::start("mengetes model");
             let r = crate::provider::probe(&p, api_key.as_deref(), &[], &db, false);
             drop(spinner);
@@ -247,13 +236,19 @@ fn step_provider(
             probe_ok = true;
             println!(
                 "{}",
-                crate::ui::notify_ok("Tes model OK, tool-calling didukung.", None)
+                crate::ui::notify_ok(
+                    "Model tersimpan dan terbukti jalan: tool-calling didukung.",
+                    None
+                )
             );
         } else {
             println!(
                 "{}",
                 crate::ui::notify_warn(
-                    &format!("Tes model: tool-calling {} (model tetap tersimpan).", tc),
+                    &format!(
+                        "Model tersimpan, belum terbukti jalan: tool-calling {}.",
+                        tc
+                    ),
                     None
                 )
             );

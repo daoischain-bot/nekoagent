@@ -216,7 +216,7 @@ pub fn create_session(db: &Db, parent: Option<&str>, title: &str, agent: &str) -
     let id = util::new_id("ses");
     let conn = db.lock().unwrap();
     if let Err(e) = conn.execute("INSERT INTO sessions(id,parent_id,title,agent,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?5,?5)",
-        params![id, parent, title, agent, util::now_ms()]) {
+        params![id, parent, crate::log::redact(title), agent, util::now_ms()]) {
         LogRecord::new("error", "sqlite", "SESSION_CREATE_FAILED", "gagal membuat sesi").cause(e.to_string()).emit();
     }
     id
@@ -276,7 +276,7 @@ pub fn create_task(db: &Db, session: &str, goal: &str) -> String {
     let id = util::new_id("task");
     let conn = db.lock().unwrap();
     if let Err(e) = conn.execute("INSERT INTO tasks(id,session_id,goal,status,created_ms,updated_ms,trace_id) VALUES(?1,?2,?3,'queued',?4,?4,?5)",
-        params![id, session, goal, util::now_ms(), crate::log::current_trace()]) {
+        params![id, session, crate::log::redact(goal), util::now_ms(), crate::log::current_trace()]) {
         LogRecord::new("error", "sqlite", "TASK_CREATE_FAILED", "gagal membuat tugas").cause(e.to_string()).emit();
     }
     id
@@ -534,6 +534,50 @@ pub fn checkpoint(db: &Db) {
         .cause(e.to_string())
         .emit();
     }
+}
+
+/// Pindah sesi via awalan id unik: tepat satu sesi cocok, selain itu
+/// error jujur (tidak ada / ambigu), tidak pernah asal pilih.
+pub fn resolve_session_prefix(db: &Db, prefix: &str) -> Result<String, String> {
+    let prefix = prefix.trim();
+    if prefix.len() < 4 {
+        return Err(
+            "awalan sesi terlalu pendek (min. 4 karakter); pakai /session untuk daftar".into(),
+        );
+    }
+    let conn = db.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM sessions WHERE substr(id,1,?2)=?1 ORDER BY updated_ms DESC LIMIT 5",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<String> = stmt
+        .query_map(params![prefix, prefix.len() as i64], |r| {
+            r.get::<_, String>(0)
+        })
+        .map(|it| it.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default();
+    let exact: Vec<&String> = rows.iter().collect();
+    match exact.len() {
+        1 => Ok(exact[0].clone()),
+        0 => Err(format!(
+            "sesi '{}' tidak ditemukan; /session untuk daftar",
+            prefix
+        )),
+        n => Err(format!(
+            "awalan '{}' ambigu ({} sesi cocok); pakai awalan lebih panjang",
+            prefix, n
+        )),
+    }
+}
+pub fn last_task_id(db: &Db, session: &str) -> Option<String> {
+    let conn = db.lock().unwrap();
+    conn.query_row(
+        "SELECT id FROM tasks WHERE session_id=?1 ORDER BY created_ms DESC LIMIT 1",
+        params![session],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
 }
 
 #[cfg(test)]
