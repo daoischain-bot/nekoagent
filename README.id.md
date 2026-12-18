@@ -1,6 +1,8 @@
 # NekoAgent
 
-Agent AI yang jalan di Termux Android ARM64. Satu binary Rust, `neko`. Provider bawa sendiri: base URL, API key, protokol, model. Tidak ada provider bawaan, dan NekoRouter tidak wajib.
+**Native Intelligence. Built for Android.**
+
+Runtime agent AI Rust native yang direkayasa untuk Termux dan perangkat ARM64.
 
 [English](README.md) · [Bahasa Indonesia](README.id.md)
 
@@ -9,7 +11,36 @@ Agent AI yang jalan di Termux Android ARM64. Satu binary Rust, `neko`. Provider 
 ![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)
 ![Android ARM64](https://img.shields.io/badge/Android-ARM64%20%2F%20Termux-green?logo=android)
 
-Versi yang didokumentasikan di sini: v1.4.1. Data di `~/.nekoagent`. Inti agent tidak butuh Python atau Node.
+NekoAgent jalan di Termux Android ARM64 sebagai satu binary Rust, `neko`. Inti agent tidak butuh Python atau Node. Data di `~/.nekoagent`.
+
+Provider bawa sendiri: base URL, API key, protokol, model. Tidak ada provider bawaan, dan NekoRouter tidak wajib. NekoAgent jalan sendiri tanpa layanan gateway apa pun.
+
+Versi yang didokumentasikan di sini: v1.4.1.
+
+## Kemampuan utama
+
+- Custom provider dengan peran brain, judge, vision, transcription, TTS, embedding, dan fallback.
+- Eksekusi tool: shell, file, git, web fetch dan search, browser, MCP, LSP, subagent, Termux:API.
+- State persisten di SQLite dengan intent log, tugas yang terputus dilanjutkan bukan diulang.
+- Memory tiga lapis, skill di-hash-pin yang menunggu review, learning di luar jalur jawaban.
+- TUI full-screen, plus Telegram dan gateway dengan heartbeat dan cron.
+- Prompt izin terikat aksi persis, argumen tool diredaksi sebelum tampil.
+
+## Arsitektur
+
+```text
+CLI/TUI ───────┐
+Telegram ──────┼──> Agent loop ──> Custom provider (endpoint kamu)
+Cron/heartbeat ┘        │
+                        ├── Tools, browser, MCP, LSP, subagent
+                        ├── Memory, skills, learning, eval
+                        └── SQLite state, intent log, scheduler
+
+Gateway ──> Telegram polling, heartbeat, cron, dashboard opsional
+Doctor ───> Konfigurasi, provider, storage, browser, Android
+```
+
+Modul di `src/`: `agent.rs` loop, approval, interrupt, subagent. `provider.rs` protokol dan probing. `tools.rs` definisi tool dan kebijakan izin. `ui.rs` dan `setup.rs` TUI dan setup. `telegram.rs` dan `scheduler.rs` gateway, cron, heartbeat. `memory.rs`, `skills.rs`, `learning.rs`. `browser.rs` dan `mcp.rs` browser CDP, MCP, LSP. `store.rs` SQLite. `backup.rs`, `doctor.rs`, `dashboard.rs`, `log.rs`.
 
 ## Install
 
@@ -49,7 +80,7 @@ neko setup \
   --allowlist 123456789
 ```
 
-## Pakai
+## Mulai cepat
 
 ```sh
 neko                 # chat
@@ -61,6 +92,8 @@ neko run "ringkas README.md"
 printf '%s\n' "cek status project ini" | neko run
 neko run --json "daftar file di workspace"
 ```
+
+## TUI
 
 Chat membuka TUI full-screen di alternate screen. Riwayat shell tidak tercampur dan kembali utuh saat keluar.
 
@@ -80,15 +113,13 @@ Sesi terakhir dilanjutkan sendiri. `/new` memulai sesi baru. Editor mendukung ku
 
 Aksi berisiko minta izin dulu: izinkan sekali, izinkan selamanya untuk perintah persis itu, atau tolak. `/over` menghentikan prompt izin sampai kamu menjalankan `/over off` atau keluar. Statusline menunjukkan saat aktif. Tidak pernah tersimpan ke config. `/permissions` menampilkan izin selamanya dan mencabutnya.
 
-Slash command: `/new`, `/session [id-prefix]`, `/model [name]`, `/over [off]`, `/permissions`, `/learn`, `/status`, `/stop`, `/retry`, `/settings`, `/skills`, `/memory`, `/cron`, `/logs`, `/doctor`, `/browser resume`, `/exit`.
-
 ## Provider dan model
 
 Empat protokol: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent. Beberapa provider bisa didaftarkan dengan peran brain, judge, vision, transcription, tts, embedding, fallback.
 
-Streaming, tool calling, vision, transcription, TTS, dan embedding tergantung provider dan model pilihanmu. Tiap kemampuan bisa diatur `auto`, `true`, atau `false`. Probe melaporkan yang terbukti. `/model` mengganti model tanpa menghapus sesi. Fallback ke provider lain terjadi antar turn, tidak di tengah tool call.
+Streaming, tool calling, vision, transcription, TTS, dan embedding tergantung provider dan model pilihanmu. Tiap kemampuan bisa diatur `auto`, `true`, atau `false`. Probe melaporkan yang terbukti, terpisah dari yang tersimpan. `/model` mengganti model tanpa menghapus sesi. Fallback ke provider lain terjadi antar turn, tidak di tengah tool call.
 
-## Tools
+## Tools, memory, skill, learning, browser
 
 Shell, file, git, web fetch, web search, browser, MCP, LSP, subagent, Termux:API. Workspace di `~/.nekoagent/workspace` kecuali kamu mengatur path lain.
 
@@ -96,19 +127,13 @@ Izin terikat aksi persis yang ditampilkan. Argumen tool diredaksi sebelum tampil
 
 State di SQLite dengan intent log. Kalau Android membunuh proses di tengah tugas, tugas dilanjutkan dari state tercatat, bukan mengulang aksi yang hasilnya tidak diketahui. `/stop` menghentikan tugas yang jalan.
 
-## Memory, skill, learning
-
 Memory tiga lapis: core, recall, archival. File Markdown plus SQLite FTS5. Embedding provider opsional. Pencarian hanya mengembalikan scope pemiliknya. Hapus dengan query kosong ditolak. Hapus massal minta konfirmasi. File core memory yang berubah di disk tidak dimuat lagi sampai kamu menyetujuinya dengan `neko memory approve-core`.
 
 Skill adalah folder berisi `SKILL.md`, di-hash-pin. Skill baru atau berubah menunggu review dan hanya aktif setelah `neko skills approve <name>`.
 
 Learning tidak jalan saat kamu menunggu jawaban. Tugas kompleks, gagal, atau dikoreksi mengantrekan refleksi. Refleksi jalan belakangan saat agent idle, HP charging atau baterai cukup, dan anggaran token mengizinkan. Bisa juga diminta langsung: `/learn`, atau bilang `pelajari itu` di chat. Proposal hanya dipromosikan kalau eval terhadap proposal nyata lulus. Skill baru tetap butuh persetujuanmu. Candidate code adalah proposal untuk kamu baca. Tidak pernah dikompilasi atau dijalankan otomatis.
 
-## Browser
-
-Urutannya: fetch internal untuk halaman statis, Obscura untuk halaman JavaScript, Chromium headless lewat CDP, lalu Firefox atau browser eksternal bila diatur.
-
-Sesi per pemilik. Browser menutup saat idle. Profil ephemeral secara default. Screenshot hanya bisa ditulis di dalam workspace. CAPTCHA, 2FA, pembayaran, dan login sensitif diserahkan ke kamu, dan hanya kamu yang bisa melanjutkan dengan `/browser resume`. Snapshot tidak memuat nilai password.
+Urutan browser: fetch internal untuk halaman statis, Obscura untuk halaman JavaScript, Chromium headless lewat CDP, lalu Firefox atau browser eksternal bila diatur. Sesi per pemilik. Browser menutup saat idle. Profil ephemeral secara default. Screenshot hanya bisa ditulis di dalam workspace. CAPTCHA, 2FA, pembayaran, dan login sensitif diserahkan ke kamu, dan hanya kamu yang bisa melanjutkan dengan `/browser resume`. Snapshot tidak memuat nilai password.
 
 ## Telegram dan gateway
 
@@ -117,6 +142,8 @@ Long polling dengan inbox persisten, allowlist, kebijakan grup, status streaming
 Mode gateway: Reliable, Battery saver, Mixed. Default-nya Mixed. Heartbeat dan cron memperhitungkan baterai, quiet hours, lease scheduler, antrean offline, dan batas proses Android. Flock menjaga gateway tidak jalan dobel. Dashboard opsional hanya bind loopback dan butuh auth dengan proteksi CSRF.
 
 ## Perintah
+
+Slash command: `/new`, `/session [id-prefix]`, `/model [name]`, `/over [off]`, `/permissions`, `/learn`, `/status`, `/stop`, `/retry`, `/settings`, `/skills`, `/memory`, `/cron`, `/logs`, `/doctor`, `/browser resume`, `/exit`.
 
 ```text
 neko                         Chat/TUI interaktif
@@ -169,7 +196,7 @@ Log JSONL terstruktur dengan komponen, kode error, trace, task, dan session. Bar
 
 Ini bukan sandbox. NekoAgent jalan sebagai user Termux kamu, sama seperti shell dan tool yang dipanggilnya. Prompt izin adalah cek kebijakan di dalam aplikasi, bukan isolasi OS. Pakai `/over` hanya kalau kamu percaya tugas dan modelnya.
 
-## Batas Android
+## Perilaku Android
 
 `neko doctor` mengecek konfigurasi, provider, Telegram, SQLite, storage, browser, Android dan Termux, baterai, phantom process, update, dan bagian yang kamu skip. Bagian yang di-skip dilaporkan belum diatur.
 
@@ -177,30 +204,14 @@ Update memakai manifest bertanda tangan Ed25519 dengan signer ter-pin, checksum,
 
 Doze, pembunuhan proses, dan phantom process killer bisa menunda heartbeat dan cron atau menghentikan kerja latar sama sekali. Mode gateway menyesuaikan baterai dan batas proses. Tidak ada mode yang membuat HP berperilaku seperti server.
 
-## Keterbatasan
+## Status pengujian dan keterbatasan
+
+v1.4.1 melewati test reproduksi, review independen, smoke PTY provider mock, GitHub Actions, dan verifikasi checksum rilis. Buktinya: [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md), [CHANGELOG.md](CHANGELOG.md).
 
 - Telegram nyata belum diuji end-to-end di HP fisik. Jalur kodenya tercakup test dan mock. Itu tidak sama dengan bot hidup di perangkat.
 - Obscura di Android belum terbukti di perangkat. Integrasi dan pipeline build-nya ada. Binary Android-nya belum lulus contract test di hardware. Browsing bisa jatuh ke Chromium atau fetch, dan `neko doctor` menyebutkan yang mana.
 - Kerja latar bisa ditunda atau dihentikan Android. Mode gateway tidak mengubah itu.
 - Vision, transcription, TTS, embedding, dan tool calling hanya jalan kalau provider dan model kamu mendukungnya.
-
-v1.4.1 melewati test reproduksi, review independen, smoke PTY provider mock, GitHub Actions, dan verifikasi checksum rilis. Buktinya: [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md), [CHANGELOG.md](CHANGELOG.md).
-
-## Arsitektur
-
-```text
-CLI/TUI ───────┐
-Telegram ──────┼──> Agent loop ──> Custom provider (endpoint kamu)
-Cron/heartbeat ┘        │
-                        ├── Tools, browser, MCP, LSP, subagent
-                        ├── Memory, skills, learning, eval
-                        └── SQLite state, intent log, scheduler
-
-Gateway ──> Telegram polling, heartbeat, cron, dashboard opsional
-Doctor ───> Konfigurasi, provider, storage, browser, Android
-```
-
-Modul di `src/`: `agent.rs` loop, approval, interrupt, subagent. `provider.rs` protokol dan probing. `tools.rs` definisi tool dan kebijakan izin. `ui.rs` dan `setup.rs` TUI dan setup. `telegram.rs` dan `scheduler.rs` gateway, cron, heartbeat. `memory.rs`, `skills.rs`, `learning.rs`. `browser.rs` dan `mcp.rs` browser CDP, MCP, LSP. `store.rs` SQLite. `backup.rs`, `doctor.rs`, `dashboard.rs`, `log.rs`.
 
 ## Dokumen
 
