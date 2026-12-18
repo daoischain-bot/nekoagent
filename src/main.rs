@@ -2879,10 +2879,12 @@ fn make_callbacks_over(
             st.flush_tail();
             match status {
                 "running" => {
-                    // Teks sebelum tool bukan jawaban final.
+                    // Satu kartu per tool: baris berjalan tidak dicetak
+                    // permanen (dulu dobel dengan kartu selesai), label
+                    // tool tampil di spinner sampai kartu final tercetak.
                     st.streamed.clear();
                     *ts.borrow_mut() = Some(std::time::Instant::now());
-                    println!("\n{}", ui::tool_running(label));
+                    st.start_spinner(label);
                 }
                 "ok" => {
                     let dur = ts.borrow_mut().take().map(|t| t.elapsed());
@@ -3279,8 +3281,8 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 w,
             );
             editor.status = status.clone();
-            if !alt.redraw_if_resized("", &status) {
-                alt.draw("", &status);
+            if !alt.redraw_if_resized(&ui::prompt(), &status) {
+                alt.draw(&ui::prompt(), &status);
             }
             alt.goto_prompt();
         }
