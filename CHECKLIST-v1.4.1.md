@@ -104,6 +104,12 @@ keluar alt-screen).
 - F17 beres terbukti: v141 f17 (tasks error teredaksi).
 - F18 beres terbukti: v141 f18 (rantai 3 butuh konfirmasi
   matches=3; LIKE a_b literal).
-Release/Actions/trio publik: (diisi sesudah push + tag v1.4.1)
+Release/Actions/trio publik: commit main 767817c, tag v1.4.1.
+Actions main run 50391320266 success, tag run 50391324479
+success. Trio publik terverifikasi: install.sh raw/main terbaca,
+release latest v1.4.1 binary ARM64 6.166.784 byte, sha256
+fdb477451a968e992ae3dec3483be2fbcd718fc5d10158d21a679199f7004e3b
+cocok dengan file .sha256 release (sha256sum -c OK), ELF
+aarch64 interpreter /system/bin/linker64.
 Sisa jujur: Telegram nyata dan Obscura Android belum diuji
 end-to-end.
