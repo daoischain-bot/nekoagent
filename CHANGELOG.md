@@ -3,6 +3,19 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.4.2] - 2026-12-19
+
+### Diperbaiki
+
+- Editor TUI tidak lagi menghapus statusline: redraw prompt satu baris
+  tetap menggambar ulang statusline, Enter tidak menggeser kursor ke
+  area status, ketikan lama tidak nempel setelah chat terkirim, dan
+  kursor kembali ke kotak chat sesudah tugas selesai.
+- Kotak approval memecah path panjang di dalam bingkai, tidak meluber.
+- Satu kartu per tool: baris berjalan tampil di spinner, kartu final
+  tercetak sekali.
+- Kotak error memakai baris pesan pertama yang tidak kosong.
+
 ## [1.4.1] - 2026-12-19
 
 ### Diperbaiki
