@@ -53,7 +53,7 @@ fn stdin_pipe_and_version() {
     let h = home();
     let (code, out) = neko(&h, &["version"]);
     assert_eq!(code, 0);
-    assert!(out.contains("neko 1.0.0"));
+    assert!(out.contains("neko 1.1.0"));
     neko(&h, &["setup", "--skip-all"]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_neko"))
         .args(["run", "--json"])

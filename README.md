@@ -20,7 +20,7 @@ dioverride dengan `NEKO_RELEASE_URL` / `NEKO_CHECKSUM_URL`.
 ## Mulai cepat
 
 ```sh
-neko setup     # wizard; setiap langkah ada "Lewati dulu", ada "Lewati semua"
+neko setup     # langsung satu-satu, Enter = skip/default
 neko doctor    # cek kesehatan; --active cek jaringan ringan, --deep mendalam
 neko chat      # chat dari terminal
 neko gateway start  # gateway Telegram + heartbeat + cron

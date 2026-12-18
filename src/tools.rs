@@ -863,7 +863,7 @@ fn tool_bash(
         .allow
         .iter()
         .any(|a| a == "bash" || a == "bash:*");
-    if (destructive || outward || (mutating && ctx.permission_mode != "full")) && !allowlisted {
+    if (destructive || outward) && !allowlisted {
         let risk = if destructive || outward {
             "tinggi"
         } else {

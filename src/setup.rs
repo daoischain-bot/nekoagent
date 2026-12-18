@@ -1,8 +1,6 @@
-//! Wizard `neko setup`: interaktif ringan untuk layar HP, setiap langkah
-//! punya pilihan "Lewati dulu", di awal ada "Lewati semua", "Mulai cepat",
-//! dan "Mulai dengan Telegram". Progres tersimpan di config (setup.progress)
-//! sehingga wizard bisa dilanjutkan; bagian yang dilewati tercatat di
-//! setup.skipped dan dilaporkan doctor sebagai belum_diatur, bukan error.
+//! Wizard `neko setup`: langsung satu-satu identitas sampai gateway,
+//! Enter = skip/pakai default. Tanpa menu mode awal, tanpa menu permission,
+//! workspace dibuat otomatis. API key ditampilkan apa adanya.
 //! Mode non-interaktif untuk otomasi/test:
 //!   --skip-all
 //!   --provider-url URL --provider-model MODEL [--provider-protocol P]
@@ -22,7 +20,6 @@ pub const STEPS: &[&str] = &[
     "web",
     "browser",
     "telegram",
-    "permission",
     "gateway",
     "heartbeat",
     "memory",
@@ -106,19 +103,6 @@ impl Input {
             }
         }
     }
-    /// Input rahasia: echo dimatikan bila stdin tty (lewat stty), selalu dipulihkan.
-    fn secret(&mut self, prompt: &str) -> String {
-        let tty = std::io::stdin().is_terminal();
-        if tty {
-            let _ = std::process::Command::new("stty").arg("-echo").status();
-        }
-        let v = self.line(prompt);
-        if tty {
-            let _ = std::process::Command::new("stty").arg("echo").status();
-            println!();
-        }
-        v
-    }
     fn ask(&mut self, label: &str, current: &str) -> String {
         let v = self.line(&format!(
             "{} [{}]: ",
@@ -181,23 +165,9 @@ impl Input {
     fn tri(&mut self, label: &str, current: &str) -> String {
         self.choice(
             label,
-            &[
-                ("auto", "auto (probe provider)"),
-                ("true", "true (paksa aktif)"),
-                ("false", "false (paksa mati)"),
-            ],
+            &[("auto", "auto"), ("true", "true"), ("false", "false")],
             current,
         )
-    }
-    /// Gerbang per langkah: true = kerjakan, false = Lewati dulu.
-    fn gate(&mut self, title: &str) -> bool {
-        let v = self
-            .line(&format!(
-                "\n== {} ==\nEnter = atur sekarang, s = Lewati dulu: ",
-                title
-            ))
-            .to_lowercase();
-        !(v == "s" || v == "skip" || v == "lewati")
     }
 }
 
@@ -206,63 +176,86 @@ fn parse_i64_list(s: &str) -> Vec<i64> {
         .filter_map(|p| p.trim().parse::<i64>().ok())
         .collect()
 }
-fn parse_str_list(s: &str) -> Vec<String> {
-    s.split([',', ';'])
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect()
-}
 
 // ---------- langkah-langkah ----------
 fn step_identitas(inp: &mut Input, cfg: &mut Config) {
-    cfg.agent.display_name = inp.ask("Nama tampilan agent", &cfg.agent.display_name.clone());
-    cfg.agent.persona = inp.ask("Persona (kosong = bawaan)", &cfg.agent.persona.clone());
-    cfg.agent.language = inp.ask("Bahasa (id/en/...)", &cfg.agent.language.clone());
+    cfg.agent.display_name = inp.ask("Nama tampilan", &cfg.agent.display_name.clone());
+    cfg.agent.persona = inp.ask("Persona", &cfg.agent.persona.clone());
+    cfg.agent.language = inp.ask("Bahasa", &cfg.agent.language.clone());
     cfg.agent.timezone = inp.ask("Timezone", &cfg.agent.timezone.clone());
 }
 
-fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
+fn step_provider(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths: &Paths) {
     if cfg.providers.is_empty() {
         cfg.providers.push(ProviderCfg::default());
     }
     let mut p = cfg.providers[0].clone();
-    p.name = inp.ask("Nama provider", &p.name.clone());
-    p.protocol = inp.choice(
-        "Protokol provider:",
-        &[
-            ("openai-chat-completions", "OpenAI Chat Completions"),
-            ("openai-responses", "OpenAI Responses"),
-            ("anthropic-messages", "Anthropic Messages"),
-            ("gemini-generate-content", "Gemini GenerateContent"),
-        ],
-        &p.protocol.clone(),
-    );
-    p.base_url = inp.ask(
-        "Base URL (mis. https://api.example.com/v1)",
-        &p.base_url.clone(),
-    );
-    let key = inp.secret("API key (tersembunyi, Enter = tetap/kosong): ");
+    p.base_url = inp.ask("Base URL", &p.base_url.clone());
+    if p.base_url.contains("anthropic.com") {
+        p.protocol = "anthropic-messages".into();
+    } else if p.base_url.contains("generativelanguage.googleapis.com") {
+        p.protocol = "gemini-generate-content".into();
+    } else if !p.base_url.is_empty() && p.protocol.is_empty() {
+        p.protocol = "openai-chat-completions".into();
+    }
+    let key = inp.line("API key: ");
     if !key.is_empty() {
         secrets.set(&p.api_key_env.clone(), &key);
     }
-    p.model = inp.ask("Model", &p.model.clone());
-    let roles = inp.ask(
-        "Peran (brain,judge,vision,transcription,tts,embedding,fallback)",
-        &p.roles.join(","),
-    );
-    let roles = parse_str_list(&roles);
-    if !roles.is_empty() {
-        p.roles = roles;
+    if p.base_url.is_empty() {
+        cfg.providers[0] = p;
+        return;
     }
-    println!("Kemampuan provider (auto = diprobe saat dipakai):");
-    p.capabilities.streaming = inp.tri("  streaming", &p.capabilities.streaming.clone());
-    p.capabilities.tool_calling = inp.tri("  tool calling", &p.capabilities.tool_calling.clone());
-    p.capabilities.vision = inp.tri("  vision", &p.capabilities.vision.clone());
-    p.capabilities.transcription =
-        inp.tri("  transkripsi suara", &p.capabilities.transcription.clone());
-    p.capabilities.text_to_speech =
-        inp.tri("  text-to-speech", &p.capabilities.text_to_speech.clone());
-    p.capabilities.embedding = inp.tri("  embedding", &p.capabilities.embedding.clone());
+    let api_key = secrets.get(&p.api_key_env);
+    println!("Mengambil daftar model...");
+    match crate::provider::list_models(&p, api_key.as_deref(), &[]) {
+        Ok(models) if !models.is_empty() => {
+            println!("{} model ditemukan", models.len());
+            for (i, m) in models.iter().enumerate() {
+                println!(
+                    "  {}. {}{}",
+                    i + 1,
+                    m,
+                    if *m == p.model { " (aktif)" } else { "" }
+                );
+            }
+            let v = inp.line("Pilih model utama: ");
+            if v.is_empty() {
+                if p.model.is_empty() {
+                    p.model = models[0].clone();
+                }
+            } else if let Ok(n) = v.parse::<usize>() {
+                if n >= 1 && n <= models.len() {
+                    p.model = models[n - 1].clone();
+                } else {
+                    p.model = v;
+                }
+            } else {
+                p.model = v;
+            }
+        }
+        Ok(_) => {
+            println!("Daftar model kosong.");
+            p.model = inp.ask("Model", &p.model.clone());
+        }
+        Err(e) => {
+            println!("Gagal mengambil daftar model: {}", e.message);
+            p.model = inp.ask("Model", &p.model.clone());
+        }
+    }
+    if !p.model.is_empty() {
+        if let Ok(db) = crate::store::open(&paths.db()) {
+            let report = crate::provider::probe(&p, api_key.as_deref(), &[], &db, false);
+            let tc = report["capabilities"]["tool_calling"]["status"]
+                .as_str()
+                .unwrap_or("unknown");
+            if tc == "supported" {
+                println!("Tes model... OK, tool-calling didukung");
+            } else {
+                println!("Tes model... tool-calling: {}", tc);
+            }
+        }
+    }
     cfg.providers[0] = p;
 }
 
@@ -276,7 +269,7 @@ fn step_tools(inp: &mut Input, cfg: &mut Config) {
     cfg.tools.browsing = inp.choice(
         "Browsing:",
         &[
-            ("auto", "auto (fetch -> Obscura -> Chromium)"),
+            ("auto", "auto"),
             ("fetch", "fetch saja"),
             ("obscura", "Obscura saja"),
             ("chromium", "Chromium saja"),
@@ -295,12 +288,9 @@ fn step_tools(inp: &mut Input, cfg: &mut Config) {
 }
 
 fn step_web(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
-    cfg.web.search_base_url = inp.ask(
-        "Base URL search API (kosong = tanpa search berbayar)",
-        &cfg.web.search_base_url.clone(),
-    );
+    cfg.web.search_base_url = inp.ask("Base URL search", &cfg.web.search_base_url.clone());
     if !cfg.web.search_base_url.is_empty() {
-        let key = inp.secret("API key search (tersembunyi, Enter = tetap): ");
+        let key = inp.line("API key: ");
         if !key.is_empty() {
             secrets.set(&cfg.web.search_api_key_env.clone(), &key);
         }
@@ -314,16 +304,10 @@ fn step_web(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
     {
         cfg.web.fetch_timeout_seconds = n;
     }
-    cfg.web.allow_private_network = inp.yes_no(
-        "Izinkan fetch jaringan privat/LAN (berisiko SSRF)",
-        cfg.web.allow_private_network,
-    );
+    cfg.web.allow_private_network = inp.yes_no("Jaringan privat", cfg.web.allow_private_network);
 }
 
 fn step_browser(inp: &mut Input, cfg: &mut Config) {
-    println!(
-        "Browser utama Obscura (render JS), kedua Chromium (CDP) untuk halaman kompleks/login."
-    );
     cfg.browser.primary_engine = inp.choice(
         "Browser utama:",
         &[
@@ -348,25 +332,13 @@ fn step_browser(inp: &mut Input, cfg: &mut Config) {
     );
     cfg.browser.profile = inp.choice(
         "Profil browser:",
-        &[
-            ("ephemeral", "ephemeral (bersih tiap sesi)"),
-            ("persistent", "persistent (login tersimpan)"),
-        ],
+        &[("ephemeral", "ephemeral"), ("persistent", "persistent")],
         &cfg.browser.profile.clone(),
     );
-    cfg.browser.obscura_path = inp.ask(
-        "Path binary Obscura (kosong = cari di PATH)",
-        &cfg.browser.obscura_path.clone(),
-    );
-    cfg.browser.chromium_path = inp.ask(
-        "Path binary Chromium (kosong = cari di PATH)",
-        &cfg.browser.chromium_path.clone(),
-    );
+    cfg.browser.obscura_path = inp.ask("Path Obscura", &cfg.browser.obscura_path.clone());
+    cfg.browser.chromium_path = inp.ask("Path Chromium", &cfg.browser.chromium_path.clone());
     cfg.browser.headless = inp.yes_no("Headless", cfg.browser.headless);
-    cfg.browser.human_handoff = inp.yes_no(
-        "Serah terima manusia untuk CAPTCHA/2FA/pembayaran",
-        cfg.browser.human_handoff,
-    );
+    cfg.browser.human_handoff = inp.yes_no("Serah terima manusia", cfg.browser.human_handoff);
 }
 
 fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
@@ -374,7 +346,7 @@ fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
     if !cfg.telegram.enabled {
         return;
     }
-    let token = inp.secret("Token bot Telegram dari @BotFather (tersembunyi, Enter = tetap): ");
+    let token = inp.line("Token bot: ");
     if !token.is_empty() {
         secrets.set(&cfg.telegram.token_env.clone(), &token);
     }
@@ -385,7 +357,7 @@ fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    cfg.telegram.allowlist = parse_i64_list(&inp.ask("Allowlist user ID (pisah koma)", &allow));
+    cfg.telegram.allowlist = parse_i64_list(&inp.ask("Allowlist user ID", &allow));
     cfg.telegram.group_policy = inp.choice(
         "Kebijakan grup:",
         &[
@@ -403,41 +375,16 @@ fn step_telegram(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    cfg.telegram.group_allowlist = parse_i64_list(&inp.ask(
-        "Allowlist grup ID (pisah koma, kosong = semua grup sesuai kebijakan)",
-        &groups,
-    ));
-}
-
-fn step_permission(inp: &mut Input, cfg: &mut Config) {
-    cfg.agent.permission_mode = inp.choice(
-        "Mode permission:",
-        &[
-            ("read-only", "read-only (aman, tanpa tulis/eksekusi)"),
-            (
-                "workspace",
-                "workspace (tulis di workspace, aksi berisiko minta izin)",
-            ),
-            ("full", "full (semua aksi, tetap ada deny-list)"),
-        ],
-        &cfg.agent.permission_mode.clone(),
-    );
-    cfg.agent.workspace = inp.ask(
-        "Folder workspace (kosong = ~/.nekoagent/workspace)",
-        &cfg.agent.workspace.clone(),
-    );
+    cfg.telegram.group_allowlist = parse_i64_list(&inp.ask("Allowlist grup ID", &groups));
 }
 
 fn step_gateway(inp: &mut Input, cfg: &mut Config) {
     cfg.power.gateway_mode = inp.choice(
         "Mode gateway:",
         &[
-            (
-                "reliable",
-                "Andal (wake-lock, respons cepat, baterai lebih boros)",
-            ),
-            ("battery_saver", "Hemat (tidur agresif, heartbeat jarang)"),
-            ("mixed", "Campuran (adaptif baterai/quiet hours)"),
+            ("reliable", "Andal"),
+            ("battery_saver", "Hemat"),
+            ("mixed", "Campuran"),
         ],
         &cfg.power.gateway_mode.clone(),
     );
@@ -464,10 +411,7 @@ fn step_heartbeat(inp: &mut Input, cfg: &mut Config) {
     {
         cfg.power.heartbeat_interval_seconds = n;
     }
-    cfg.power.quiet_hours = inp.ask(
-        "Quiet hours (HH:MM-HH:MM, kosong = tidak ada)",
-        &cfg.power.quiet_hours.clone(),
-    );
+    cfg.power.quiet_hours = inp.ask("Quiet hours", &cfg.power.quiet_hours.clone());
     if let Ok(n) = inp
         .ask(
             "Baterai minimum heartbeat (%)",
@@ -487,10 +431,7 @@ fn step_heartbeat(inp: &mut Input, cfg: &mut Config) {
         cfg.power.heavy_work_min_battery = n;
     }
     if let Ok(n) = inp
-        .ask(
-            "Process budget (phantom killer)",
-            &cfg.power.process_budget.to_string(),
-        )
+        .ask("Process budget", &cfg.power.process_budget.to_string())
         .parse()
     {
         cfg.power.process_budget = n;
@@ -511,14 +452,11 @@ fn step_memory(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
     cfg.memory.embedding = inp.tri("Embedding memori", &cfg.memory.embedding.clone());
     cfg.features.learning = inp.yes_no("Learning/self-improvement", cfg.features.learning);
     if cfg.features.learning {
-        cfg.learning.auto_promote = inp.yes_no(
-            "Promosi otomatis setelah lulus eval",
-            cfg.learning.auto_promote,
-        );
+        cfg.learning.auto_promote = inp.yes_no("Promosi otomatis", cfg.learning.auto_promote);
         cfg.learning.candidate_build = inp.choice(
             "Build kandidat:",
             &[
-                ("auto", "auto (jaringan/baterai/storage)"),
+                ("auto", "auto"),
                 ("github-actions", "GitHub Actions"),
                 ("local", "lokal di HP"),
                 ("queue", "antre sampai kondisi baik"),
@@ -537,16 +475,13 @@ fn step_memory(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
         }
         if secrets.get(&cfg.dashboard.token_env).is_none() {
             secrets.set(&cfg.dashboard.token_env.clone(), &util::random_hex(24));
-            println!("Token dashboard dibuat otomatis dan disimpan di secrets.toml.");
+            println!("Token dashboard dibuat.");
         }
     }
-    cfg.update.channel_url = inp.ask(
-        "URL manifest update (kosong = update manual)",
-        &cfg.update.channel_url.clone(),
-    );
+    cfg.update.channel_url = inp.ask("URL update", &cfg.update.channel_url.clone());
     if !cfg.update.channel_url.is_empty() {
         cfg.update.pinned_signer_pubkey = inp.ask(
-            "Public key signer update (base64, wajib)",
+            "Public key signer",
             &cfg.update.pinned_signer_pubkey.clone(),
         );
         cfg.update.auto_update = inp.yes_no("Auto-update", cfg.update.auto_update);
@@ -554,7 +489,7 @@ fn step_memory(inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
 }
 
 fn step_logging(inp: &mut Input, cfg: &mut Config) {
-    cfg.logging.debug = inp.yes_no("Logging debug (secret tetap diredaksi)", cfg.logging.debug);
+    cfg.logging.debug = inp.yes_no("Logging debug", cfg.logging.debug);
     if let Ok(n) = inp
         .ask(
             "Retensi log (hari)",
@@ -584,15 +519,14 @@ fn step_logging(inp: &mut Input, cfg: &mut Config) {
     }
 }
 
-fn run_step(step: &str, inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets) {
+fn run_step(step: &str, inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets, paths: &Paths) {
     match step {
         "identitas" => step_identitas(inp, cfg),
-        "provider" => step_provider(inp, cfg, secrets),
+        "provider" => step_provider(inp, cfg, secrets, paths),
         "tools" => step_tools(inp, cfg),
         "web" => step_web(inp, cfg, secrets),
         "browser" => step_browser(inp, cfg),
         "telegram" => step_telegram(inp, cfg, secrets),
-        "permission" => step_permission(inp, cfg),
         "gateway" => step_gateway(inp, cfg),
         "heartbeat" => step_heartbeat(inp, cfg),
         "memory" => step_memory(inp, cfg, secrets),
@@ -607,17 +541,16 @@ fn run_step(step: &str, inp: &mut Input, cfg: &mut Config, secrets: &mut Secrets
 
 fn step_title(step: &str) -> &'static str {
     match step {
-        "identitas" => "Identitas: nama/persona/bahasa/timezone",
-        "provider" => "Provider AI (custom provider saja)",
+        "identitas" => "Identitas",
+        "provider" => "Provider",
         "tools" => "Tools",
         "web" => "Web fetch/search",
-        "browser" => "Browser (Obscura utama, Chromium kedua)",
+        "browser" => "Browser",
         "telegram" => "Telegram",
-        "permission" => "Permission + workspace",
-        "gateway" => "Mode gateway Andal/Hemat/Campuran",
-        "heartbeat" => "Heartbeat/cron/quiet hours/baterai",
-        "memory" => "Memory/learning/dashboard/update",
-        "logging" => "Logging debug/retensi",
+        "gateway" => "Gateway",
+        "heartbeat" => "Heartbeat",
+        "memory" => "Memory",
+        "logging" => "Logging",
         _ => "Langkah",
     }
 }
@@ -911,86 +844,25 @@ pub fn run_setup(cfg: &mut Config, secrets: &mut Secrets, paths: &Paths, args: &
         };
     }
 
-    // ---------- interaktif ----------
+    // ---------- interaktif: langsung satu-satu, Enter = skip/default ----------
     let mut inp = Input::new();
-    println!("NekoAgent setup — semua langkah bisa dilewati dan dilanjutkan nanti.");
-    let resume = !cfg.setup.completed && cfg.setup.progress.values().any(|v| v == "done");
-    if resume {
-        println!("Progres setup sebelumnya ditemukan; langkah selesai akan dilewati (pakai --redo untuk mengulang semua).");
-    }
-    let redo = has_arg(args, "--redo");
-
-    let mode = inp.choice(
-        "Mulai dari mana?",
-        &[
-            ("skip-all", "Lewati semua (default aman, atur nanti)"),
-            ("quick", "Mulai cepat (identitas + provider + permission)"),
-            (
-                "telegram",
-                "Mulai dengan Telegram (provider + Telegram + permission + gateway)",
-            ),
-            ("full", "Lengkap (semua langkah)"),
-        ],
-        "quick",
-    );
-
-    if mode == "skip-all" {
-        for step in STEPS {
-            mark(cfg, step, "skipped");
-        }
-        cfg.setup.completed = false;
-        return match persist(cfg, secrets, paths) {
-            Ok(()) => {
-                print_summary(cfg, secrets, paths);
-                0
-            }
-            Err(e) => {
-                eprintln!("setup gagal menyimpan: {}", e);
-                1
-            }
-        };
-    }
-
-    let plan: Vec<&str> = match mode.as_str() {
-        "quick" => vec!["identitas", "provider", "permission"],
-        "telegram" => vec!["provider", "telegram", "permission", "gateway"],
-        _ => STEPS.to_vec(),
-    };
-    // langkah di luar rencana mode cepat/telegram dicatat sebagai dilewati
-    for step in STEPS {
-        if !plan.contains(step) && cfg.setup.progress.get(*step).map(|s| s.as_str()) != Some("done")
-        {
-            mark(cfg, step, "skipped");
-        }
-    }
-
-    for step in &plan {
-        if resume && !redo && cfg.setup.progress.get(*step).map(|s| s.as_str()) == Some("done") {
-            println!("(lewati {}: sudah selesai sebelumnya)", step);
-            continue;
-        }
-        if inp.gate(step_title(step)) {
-            run_step(step, &mut inp, cfg, secrets);
-            mark(cfg, step, "done");
-        } else {
-            mark(cfg, step, "skipped");
-            println!(
-                "{} dilewati dulu; bisa diatur nanti dengan `neko setup`.",
-                step
-            );
-        }
-        // progres tersimpan tiap langkah: aman bila proses dibunuh Android
+    println!("NekoAgent setup");
+    cfg.agent.permission_mode = "workspace".into();
+    paths.ensure_all(cfg);
+    let total = STEPS.len();
+    for (i, step) in STEPS.iter().enumerate() {
+        println!("\n[{}/{}] {}", i + 1, total, step_title(step));
+        run_step(step, &mut inp, cfg, secrets, paths);
+        mark(cfg, step, "done");
         if let Err(e) = persist(cfg, secrets, paths) {
             eprintln!("gagal menyimpan progres setup: {}", e);
             return 1;
         }
         if inp.eof {
-            println!("Input berakhir; progres tersimpan, lanjutkan dengan `neko setup`.");
             print_summary(cfg, secrets, paths);
             return 0;
         }
     }
-
     cfg.setup.completed = true;
     match persist(cfg, secrets, paths) {
         Ok(()) => {

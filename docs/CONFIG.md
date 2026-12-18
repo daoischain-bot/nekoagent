@@ -22,7 +22,8 @@ display_name = "NekoAgent"
 persona = ""
 language = "id"
 timezone = "Asia/Jakarta"
-permission_mode = "workspace"   # read-only | workspace | full
+permission_mode = "workspace"   # read-write; aksi berisiko minta izin di chat
+theme = "neko"                  # neko | sakura | ocean | mono
 workspace = ""                  # kosong = ~/.nekoagent/workspace
 max_steps = 40
 max_task_seconds = 1800

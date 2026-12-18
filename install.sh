@@ -101,7 +101,7 @@ fi
 
 if [ -t 0 ] && [ -t 1 ]; then
   echo ""
-  echo "Menjalankan setup interaktif (semua langkah bisa dilewati)..."
+  echo "Menjalankan setup..."
   "$BIN_DIR/neko" setup || true
 else
   echo "Non-interaktif: menjalankan setup --skip-all (default aman)."

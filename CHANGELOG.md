@@ -3,6 +3,23 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.1.0] - 2026-12-18
+
+### Diubah
+
+- UI CLI modern: banner gradasi, versi kecil rata kanan, pill status,
+  kotak membulat, markdown + syntax highlight, spinner + timer, kartu
+  tool dengan durasi, diff berwarna, riwayat panah atas-bawah,
+  autocomplete slash, tema warna di config (`agent.theme`).
+- `neko setup` tanpa menu mode awal: langsung satu-satu identitas sampai
+  gateway, Enter = skip/default. Provider fetch daftar model lalu pilih
+  model utama; `/model` di chat fetch dan pilih, `/model nama` langsung
+  ganti, model baru dites tool-calling.
+- API key ditampilkan apa adanya saat diisi. Workspace dibuat otomatis.
+- Tanpa menu mode permission: agent langsung read-write, aksi berisiko
+  minta izin di chat (sekali / selamanya / tolak), pilihan selamanya
+  tersimpan di `permissions.allow`.
+
 ## [1.0.0] - 2026-12-18
 
 Rilis lengkap pertama: semua fitur dibangun terintegrasi dalam satu versi

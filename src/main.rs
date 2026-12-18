@@ -39,6 +39,7 @@ struct App {
 fn boot() -> App {
     let paths = Paths::new();
     let cfg = config::load_config(&paths);
+    ui::set_theme(&cfg.agent.theme);
     paths.ensure_all(&cfg);
     log::init(
         paths.logs(),
@@ -157,7 +158,7 @@ fn print_help() {
         ),
         (
             "neko setup [--skip-all] [--redo]",
-            "wizard setup, semua langkah bisa Lewati dulu",
+            "setup satu-satu, Enter = skip/default",
         ),
         ("neko config [show|path]", "lihat konfigurasi"),
         (
@@ -547,25 +548,81 @@ fn cmd_provider(app: &mut App, args: &[String]) -> i32 {
     }
 }
 
-fn cmd_model(app: &mut App, args: &[String]) -> i32 {
-    if let Some(m) = args.first() {
-        if let Some(p) = app.cfg.providers.first_mut() {
-            p.model = m.clone();
-            let _ = config::save_config(&app.paths, &app.cfg);
-            println!("Model aktif: {}", ui::cyan(m));
-            return 0;
-        }
+fn set_model_tested(app: &mut App, model: &str) -> i32 {
+    let Some(p) = app.cfg.provider_for_role("brain").cloned() else {
         eprintln!("Belum ada provider.");
         return 2;
+    };
+    let mut test_cfg = p.clone();
+    test_cfg.model = model.to_string();
+    let key = app.secrets.get(&p.api_key_env);
+    let report = provider::probe(&test_cfg, key.as_deref(), &[], &app.db, false);
+    let tc = report["capabilities"]["tool_calling"]["status"]
+        .as_str()
+        .unwrap_or("unknown");
+    if tc != "supported" {
+        println!("Peringatan: tool-calling model ini: {}", tc);
     }
-    match app.cfg.provider_for_role("brain") {
-        Some(p) => {
-            println!("{}/{} ({})", p.name, p.model, p.protocol);
+    if let Some(pr) = app.cfg.providers.iter_mut().find(|x| x.name == p.name) {
+        pr.model = model.to_string();
+    }
+    if let Err(e) = config::save_config(&app.paths, &app.cfg) {
+        eprintln!("{}", e);
+        return 3;
+    }
+    println!("Model aktif: {}", ui::cyan(model));
+    0
+}
+
+fn cmd_model(app: &mut App, args: &[String]) -> i32 {
+    if let Some(m) = args.first() {
+        return set_model_tested(app, m);
+    }
+    let Some(p) = app.cfg.provider_for_role("brain").cloned() else {
+        println!("Model belum diatur. Jalankan `neko setup`.");
+        return 2;
+    };
+    if !std::io::stdin().is_terminal() {
+        println!("{}/{} ({})", p.name, p.model, p.protocol);
+        return 0;
+    }
+    let key = app.secrets.get(&p.api_key_env);
+    println!("Mengambil daftar model...");
+    match provider::list_models(&p, key.as_deref(), &[]) {
+        Ok(models) if !models.is_empty() => {
+            for (i, m) in models.iter().enumerate() {
+                println!(
+                    "  {}. {}{}",
+                    i + 1,
+                    m,
+                    if *m == p.model { " (aktif)" } else { "" }
+                );
+            }
+            print!("Pilih nomor: ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() {
+                return 3;
+            }
+            let v = line.trim();
+            if v.is_empty() {
+                println!("Model aktif: {}", ui::cyan(&p.model));
+                return 0;
+            }
+            let model = match v.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= models.len() => models[n - 1].clone(),
+                _ => v.to_string(),
+            };
+            set_model_tested(app, &model)
+        }
+        Ok(_) => {
+            println!("Daftar model kosong. Model aktif: {}", ui::cyan(&p.model));
             0
         }
-        None => {
-            println!("Model belum diatur. Jalankan `neko setup`.");
-            2
+        Err(e) => {
+            eprintln!("Gagal mengambil daftar model: {}", e.message);
+            println!("Model aktif: {}", ui::cyan(&p.model));
+            3
         }
     }
 }
@@ -1273,7 +1330,8 @@ fn cmd_restore(app: &App, args: &[String]) -> i32 {
     }
 }
 
-fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> bool {
+fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
+    // 1 = sekali, 2 = selamanya, 0 = tolak
     if !std::io::stdin().is_terminal() {
         LogRecord::new(
             "warn",
@@ -1283,20 +1341,24 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> bool {
         )
         .field("action", summary.to_string())
         .emit();
-        return false;
+        return 0;
     }
     println!("\n{}", ui::approval_box(summary, risk));
-    print!("{} ", ui::amber("Pilih [y/n]:"));
+    print!("{} ", ui::amber("Pilih [1/2/3]:"));
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
+        return 0;
     }
-    let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "ya");
+    let choice = match line.trim().to_lowercase().as_str() {
+        "1" | "y" | "yes" | "ya" => 1,
+        "2" | "selamanya" | "always" => 2,
+        _ => 0,
+    };
     LogRecord::new(
         "info",
         "cli",
-        if yes {
+        if choice > 0 {
             "APPROVAL_GRANTED"
         } else {
             "APPROVAL_DENIED"
@@ -1304,14 +1366,43 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> bool {
         format!("approval CLI: {}", summary),
     )
     .emit();
-    yes
+    choice
 }
 
-fn make_callbacks(yes: bool, json_mode: bool) -> agent::AgentCallbacks {
+fn make_callbacks(
+    app_cfg: &Config,
+    app_paths: &Paths,
+    yes: bool,
+    json_mode: bool,
+) -> agent::AgentCallbacks {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+    let spinner: Rc<RefCell<Option<ui::Spinner>>> = Rc::new(RefCell::new(None));
+    let md: Rc<RefCell<ui::MarkdownStream>> = Rc::new(RefCell::new(ui::MarkdownStream::new()));
+    let tool_start: Rc<RefCell<Option<std::time::Instant>>> = Rc::new(RefCell::new(None));
+    if !json_mode && std::io::stdout().is_terminal() {
+        *spinner.borrow_mut() = Some(ui::Spinner::start("berpikir"));
+    }
+    let sp1 = spinner.clone();
+    let md1 = md.clone();
+    let sp2 = spinner.clone();
+    let md2 = md.clone();
+    let ts = tool_start.clone();
+    let always: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+    let cfg_clone = app_cfg.clone();
+    let paths_home = app_paths.home.clone();
     agent::AgentCallbacks {
         on_delta: Box::new(move |d| {
-            if !json_mode {
-                print!("{}", d);
+            if json_mode {
+                return;
+            }
+            if let Some(sp) = sp1.borrow_mut().take() {
+                sp.stop();
+            }
+            let out = md1.borrow_mut().push(d);
+            if !out.is_empty() {
+                print!("{}", out);
                 let _ = std::io::stdout().flush();
             }
         }),
@@ -1319,17 +1410,60 @@ fn make_callbacks(yes: bool, json_mode: bool) -> agent::AgentCallbacks {
             if json_mode {
                 return;
             }
-            match status {
-                "running" => println!("\n{}", ui::tool_running(&format!("{} berjalan…", label))),
-                "ok" => println!("{}", ui::tool_line(true, label)),
-                _ => println!("{}", ui::tool_line(false, label)),
+            if let Some(sp) = sp2.borrow_mut().take() {
+                sp.stop();
             }
+            let tail = md2.borrow_mut().finish();
+            if !tail.is_empty() {
+                print!("{}", tail);
+            }
+            match status {
+                "running" => {
+                    *ts.borrow_mut() = Some(std::time::Instant::now());
+                    println!("\n{}", ui::tool_running(label));
+                }
+                "ok" => {
+                    let dur = ts.borrow_mut().take().map(|t| t.elapsed());
+                    println!("{}", ui::tool_card(true, label, dur));
+                }
+                _ => {
+                    let dur = ts.borrow_mut().take().map(|t| t.elapsed());
+                    println!("{}", ui::tool_card(false, label, dur));
+                }
+            }
+            let _ = std::io::stdout().flush();
         }),
         approve: Box::new(move |summary, risk, hash| {
             if yes {
                 return true;
             }
-            approval_prompt(summary, risk, hash)
+            let tool = summary
+                .split([' ', ':', '('])
+                .next()
+                .unwrap_or(summary)
+                .to_string();
+            if always.borrow().contains(&tool) {
+                return true;
+            }
+            match approval_prompt(summary, risk, hash) {
+                1 => true,
+                2 => {
+                    always.borrow_mut().insert(tool.clone());
+                    let paths = Paths {
+                        home: paths_home.clone(),
+                    };
+                    let mut cfg = config::load_config(&paths);
+                    if !cfg.permissions.allow.iter().any(|a| a == &tool) {
+                        cfg.permissions.allow.push(tool);
+                    }
+                    let _ = cfg_clone;
+                    if let Err(e) = config::save_config(&paths, &cfg) {
+                        eprintln!("gagal menyimpan izin selamanya: {}", e);
+                    }
+                    true
+                }
+                _ => false,
+            }
         }),
     }
 }
@@ -1358,7 +1492,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
         return 2;
     }
     let session = store::create_session(&app.db, None, &util::truncate(&goal, 60), "main");
-    let mut cb = make_callbacks(yes, json_mode);
+    let mut cb = make_callbacks(&app.cfg, &app.paths, yes, json_mode);
     let out = agent::run_task(agent::RunTask {
         cfg: &app.cfg,
         secrets: &app.secrets,
@@ -1377,7 +1511,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
             "text": out.text, "error_code": out.error_code, "trace_id": out.trace_id, "exit_code": out.exit_code})
         );
     } else if out.status == "completed" {
-        println!("\n{}", ui::wrap(&out.text, ui::term_width(), ""));
+        println!("\n{}", ui::render_markdown(&out.text));
     } else {
         eprintln!(
             "\n{}",
@@ -1396,10 +1530,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
     ensure_gateway(app);
     // first run opens setup
     if !app.paths.config().exists() && std::io::stdin().is_terminal() {
-        println!(
-            "{}",
-            ui::green("Selamat datang di NekoAgent. Setup dulu — semua langkah bisa Lewati dulu.")
-        );
+        println!("{}", ui::green("NekoAgent setup"));
         let _ = setup::run_setup(&mut app.cfg, &mut app.secrets, &app.paths, &[]);
         app.cfg = config::load_config(&app.paths);
         app.secrets = Secrets::load(&app.paths);
@@ -1422,30 +1553,16 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         )
     );
     println!("{}", ui::footer());
-    let stdin = std::io::stdin();
+    let mut editor = ui::LineEditor::new();
     let mut last_goal = String::new();
     loop {
-        print!("{}", ui::prompt());
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => {
+        let line = match editor.read_line(&ui::prompt()) {
+            Some(l) => l,
+            None => {
                 println!();
                 return 0;
-            } // EOF / Ctrl-D
-            Ok(_) => {}
-            Err(e) => {
-                LogRecord::new(
-                    "error",
-                    "cli",
-                    "CLI_READ_FAILED",
-                    "gagal membaca input chat",
-                )
-                .cause(e.to_string())
-                .emit();
-                return 3;
             }
-        }
+        };
         let input = line.trim().to_string();
         if input.is_empty() {
             continue;
@@ -1525,7 +1642,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
 
 fn run_chat_turn(app: &mut App, session: &str, goal: &str) {
     println!("{}", ui::neko_label());
-    let mut cb = make_callbacks(false, false);
+    let mut cb = make_callbacks(&app.cfg, &app.paths, false, false);
     let out = agent::run_task(agent::RunTask {
         cfg: &app.cfg,
         secrets: &app.secrets,

@@ -50,6 +50,7 @@ pub struct AgentCfg {
     pub max_task_seconds: u64,
     pub max_tokens_per_task: u64,
     pub system_prompt_extra: String,
+    pub theme: String, // neko|sakura|ocean|mono
 }
 impl Default for AgentCfg {
     fn default() -> Self {
@@ -64,6 +65,7 @@ impl Default for AgentCfg {
             max_task_seconds: 1800,
             max_tokens_per_task: 400_000,
             system_prompt_extra: "".into(),
+            theme: "neko".into(),
         }
     }
 }

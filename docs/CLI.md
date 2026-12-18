@@ -9,7 +9,7 @@ Semua error dicatat terstruktur — lihat [LOGGING.md](LOGGING.md).
 |---|---|
 | `neko` / `neko chat [pesan]` | Chat interaktif streaming; pertama kali membuka setup. Slash: `/new /model /status /stop /retry /logs /doctor /settings /skills /memory /cron /exit`. |
 | `neko run "perintah" [--json] [--yes]` | Satu tugas headless; stdin pipe juga bisa. |
-| `neko setup` | Wizard interaktif. Setiap langkah ada "Lewati dulu"; awal ada "Lewati semua", "Mulai cepat", "Mulai dengan Telegram", "Lengkap". Progres tersimpan, bisa dilanjutkan. |
+| `neko setup` | Langsung satu-satu identitas sampai gateway, Enter = skip/default. Provider fetch daftar model, pilih model utama. |
 | `neko config [show|path]` | Lihat konfigurasi aktif / path config. |
 | `neko provider list|add|test` | Kelola dan contract-test custom provider. |
 | `neko model` | Lihat/ganti model dan peran provider aktif. |

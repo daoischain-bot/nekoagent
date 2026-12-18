@@ -104,7 +104,7 @@ fn passive(cfg: &Config, secrets: &Secrets, db: &Db, paths: &Paths, c: &mut Chec
             "config",
             "belum_diatur",
             "belum ada config.toml; default aman dipakai",
-            "jalankan `neko setup` (boleh Lewati semua)",
+            "jalankan `neko setup`",
             Value::Null,
         );
     }
