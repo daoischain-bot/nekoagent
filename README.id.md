@@ -1,8 +1,6 @@
 # NekoAgent
 
-**Native Intelligence. Built for Android.**
-
-Runtime agent AI Rust native yang dirancang untuk Termux dan Android ARM64.
+Agent AI yang jalan di Termux Android ARM64. Satu binary Rust, `neko`. Provider bawa sendiri: base URL, API key, protokol, model. Tidak ada provider bawaan, dan NekoRouter tidak wajib.
 
 [English](README.md) · [Bahasa Indonesia](README.id.md)
 
@@ -11,161 +9,33 @@ Runtime agent AI Rust native yang dirancang untuk Termux dan Android ARM64.
 ![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)
 ![Android ARM64](https://img.shields.io/badge/Android-ARM64%20%2F%20Termux-green?logo=android)
 
-NekoAgent adalah runtime agent AI yang mengutamakan terminal dan dirancang
-mengikuti batas serta kemampuan HP Android yang menjalankan Termux.
-Programnya satu binary Rust native bernama `neko`, dengan provider model
-yang dapat diatur sendiri, eksekusi tools, state dan memori persisten,
-skill yang ditinjau sebelum aktif, antarmuka terminal full-screen, serta
-operasi Telegram dan gateway opsional. Agent intinya tidak memerlukan
-runtime Python atau Node.
+Versi yang didokumentasikan di sini: v1.4.1. Data di `~/.nekoagent`. Inti agent tidak butuh Python atau Node.
 
-Tidak ada provider bawaan yang dipaksakan. Pengguna mengatur endpoint, API
-key, protokol, dan modelnya sendiri. NekoAgent bekerja independen dari
-NekoRouter dan layanan gateway lain mana pun; tidak ada server atau akun
-NekoRouter yang wajib dimiliki.
-
-Versi yang didokumentasikan: **v1.4.1**.
-
-> **Baca ini sebelum mengandalkannya**
->
-> - **Telegram belum diuji end-to-end di HP fisik.** Jalurnya tercakup
->   kode, test, dan mock, bukan bot nyata yang terbukti jalan di perangkat
->   sungguhan.
-> - **Obscura di Android belum terbukti di perangkat.** Integrasi dan
->   pipeline build-nya ada, tetapi binary Android-nya belum lulus contract
->   test di hardware. Browsing dapat jatuh ke Chromium atau fetch internal,
->   dan `neko doctor` melaporkan keadaannya.
-> - **Batas latar Android berlaku.** Doze, pembunuhan proses, dan batas
->   phantom process dapat menunda heartbeat/cron atau menghentikan kerja
->   latar. Mode gateway menyesuaikan perilaku; tidak ada yang menjanjikan
->   proses selalu hidup seperti server.
-> - **Approval bukan sandbox.** NekoAgent berjalan dengan hak pengguna
->   Termux yang sama seperti shell dan tools yang dipanggilnya. Prompt
->   izinnya adalah gerbang kebijakan aplikasi, bukan isolasi tingkat
->   sistem operasi.
-
-## Kemampuan utama
-
-- **Runtime native** — satu binary Rust untuk Termux di Android ARM64
-  (`aarch64`), state SQLite lokal, data di `~/.nekoagent` secara bawaan.
-- **Provider dan model pilihan sendiri** — protokol OpenAI Chat
-  Completions, OpenAI Responses, Anthropic Messages, dan Gemini
-  GenerateContent, dengan streaming, tool calling, vision, transkripsi,
-  TTS, dan embedding yang sadar kemampuan provider.
-- **Tools agent** — shell, file, git, web fetch dan search, browser, MCP,
-  LSP, subagent, dan Termux:API, di belakang approval yang terikat aksi.
-- **Memori dan skill** — memori core, recall, dan archival; skill
-  `SKILL.md` yang dipin hash dan ditinjau sebelum aktif; learning yang
-  mengajukan proposal perubahan, bukan menerapkannya diam-diam.
-- **Antarmuka terminal** — TUI full-screen dengan jawaban streaming,
-  slash command, lanjut sesi, dan kartu tool ringkas.
-- **Operasi sadar HP** — gateway Telegram mode Andal, Hemat, dan Campuran,
-  heartbeat dan cron yang memperhitungkan baterai serta batas proses
-  Android, logging terstruktur, backup/restore, dan diagnosis melalui
-  `neko doctor`.
-
-## Gambaran arsitektur
-
-```text
-CLI/TUI ───────┐
-Telegram ──────┼──> Agent loop ──> Custom provider (endpoint pengguna)
-Cron/heartbeat ┘        │
-                        ├── Tools, browser, MCP, LSP, subagent
-                        ├── Memory, skills, learning, eval
-                        └── SQLite state, intent log, scheduler
-
-Gateway ──> Telegram polling, heartbeat, cron, dashboard opsional
-Doctor ───> Konfigurasi, provider, storage, browser, Android
-```
-
-Gateway adalah proses jangka panjang untuk Telegram, heartbeat, dan cron,
-dan memegang lock agar tidak pernah berjalan ganda. State berada di SQLite
-dengan intent log, sehingga tugas dapat dilanjutkan setelah proses berhenti
-atau dibunuh Android. Modul utama di `src/`:
-
-- `agent.rs` — loop agent, approval, interrupt, subagent.
-- `provider.rs` — protokol custom provider dan probe kemampuan.
-- `tools.rs` — definisi tools, kebijakan izin, eksekusi.
-- `ui.rs`, `setup.rs` — TUI, editor, picker, setup dua langkah.
-- `telegram.rs`, `scheduler.rs` — gateway, cron, heartbeat, antrean.
-- `memory.rs`, `skills.rs`, `learning.rs` — memori, skill, refleksi,
-  eval.
-- `browser.rs`, `mcp.rs` — browser CDP, MCP, LSP.
-- `store.rs` — SQLite, sesi, tugas, intent.
-- `backup.rs`, `doctor.rs`, `dashboard.rs`, `log.rs` — backup/restore/
-  update, diagnosis, dashboard lokal, logging.
-
-## Instalasi di Termux
-
-Rilis resmi ditujukan untuk perangkat `aarch64`/`arm64`:
+## Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/daoischain-bot/nekoagent/main/install.sh | sh
 ```
 
-Installer memastikan arsitektur ARM64, mengunduh binary rilis terbaru,
-memverifikasi checksum secara wajib sebelum memasang, menaruh binary di
-`$PREFIX/bin/neko`, membuat folder data di `~/.nekoagent` tanpa menghapus
-data lama, lalu menjalankan setup interaktif bila terminal tersedia atau
-`neko setup --skip-all` bila tidak interaktif.
+Installer mengecek ARM64, mengunduh rilis terbaru, memverifikasi checksum, lalu memasang binary di `$PREFIX/bin/neko`. Data lama di `~/.nekoagent` tidak dihapus. Kalau ada terminal, setup interaktif jalan. Kalau tidak, `neko setup --skip-all`.
 
-Sumber unduhan dapat diganti melalui `NEKO_RELEASE_URL` dan
-`NEKO_CHECKSUM_URL`. Folder data dapat diganti melalui `NEKO_HOME`.
-Obscura bersifat opsional saat instalasi (`NEKO_OBSCURA_URL` beserta
-checksum-nya); tanpa itu browsing jatuh ke Chromium atau fetch internal.
+`NEKO_RELEASE_URL` dan `NEKO_CHECKSUM_URL` mengganti sumber unduhan. `NEKO_HOME` mengganti folder data. Obscura opsional saat install (`NEKO_OBSCURA_URL` plus checksum-nya). Tanpa itu, browsing memakai Chromium atau fetch biasa.
 
-## Setup awal
+## Setup
 
 ```sh
 neko setup
 ```
 
-Setup hanya menanyakan hal yang memang harus berasal dari pengguna, dalam
-dua langkah. Setiap langkah dapat dilewati dan diselesaikan nanti.
+Dua langkah. Keduanya bisa dilewati dan dilanjutkan nanti.
 
-### 1. Provider
+Provider dulu. Isi base URL dan API key, pilih model dari daftar yang diambil dari provider kamu, atau ketik nama model kalau fetch gagal. API key tampil apa adanya saat diketik, jadi lakukan di tempat yang tidak terlihat orang. Setup mengetes provider sebelum menyebut model siap. Model yang tersimpan tapi gagal tes dilaporkan tersimpan, bukan jalan. Enter di base URL untuk skip. Tanpa provider agent tidak bisa menjawab, tapi setup dan `neko doctor` tetap terbuka.
 
-```text
-[1/2] Provider
-Base URL (Enter = skip): https://...
-API key: ...
-Mengambil daftar model...
-Pilih model utama: ...
-```
+Telegram kedua. Token bot dan user ID kamu, atau Enter untuk skip. Telegram mati sampai keduanya terisi.
 
-- API key ditampilkan apa adanya saat diketik, sesuai desain. Ketik di
-  tempat yang tidak terlihat orang lain.
-- Daftar model diambil dari provider pengguna dan dipilih dengan pencarian
-  ketik. Bila daftar gagal diambil atau kosong, nama model dapat diketik
-  manual.
-- Model tersimpan dibedakan dari model yang terbukti jalan. Langkah
-  provider hanya selesai setelah probe provider berhasil.
-- Enter pada base URL melewati provider. Agent belum dapat berpikir sampai
-  provider diatur, tetapi setup dan doctor tetap dapat dibuka.
+Sisanya default: workspace dibuatkan, mode gateway Mixed, heartbeat, cron, memory, learning, dan logging memakai nilai bawaan. Ubah belakangan lewat `/settings`, perintah CLI, atau `config.toml`.
 
-### 2. Telegram
-
-```text
-[2/2] Telegram
-Token bot (Enter = skip): ...
-User ID kamu: ...
-```
-
-- Token dan user ID hanya diperlukan untuk bot Telegram.
-- Enter melewati Telegram; CLI tetap dapat dipakai.
-- Telegram tidak diaktifkan bila token atau allowlist belum lengkap.
-- Seperti dicatat di atas, pemakaian Telegram nyata di HP belum
-  tervalidasi end-to-end.
-
-Pengaturan lain memakai default otomatis: workspace dibuat sendiri, tools
-dan fitur mengikuti kemampuan provider/perangkat, gateway memakai mode
-Campuran, serta heartbeat, cron, memory, learning, dan logging memakai
-nilai bawaan. Pengaturan lanjutan dapat diubah melalui `/settings`,
-perintah CLI terkait, atau `config.toml`.
-
-Setup non-interaktif membaca secret dari environment yang disebutkan lalu
-menyimpannya ke `secrets.toml`. Jangan menaruh API key atau token di
-`config.toml`.
+Setup non-interaktif mengambil secret dari environment variable dan menyimpannya di `secrets.toml`. Jangan taruh key dan token di `config.toml`.
 
 ```sh
 neko setup --skip-all
@@ -179,154 +49,85 @@ neko setup \
   --allowlist 123456789
 ```
 
-## Mulai memakai
+## Pakai
 
 ```sh
-neko                 # masuk TUI chat
-neko chat            # sama seperti di atas
-neko doctor          # diagnosis pasif
-neko doctor --deep   # diagnosis aktif dan mendalam
-neko status          # ringkasan keadaan agent
+neko                 # chat
+neko doctor          # cek config, provider, storage, browser, Android
+neko doctor --deep   # cek aktif
+neko status
 neko gateway start   # Telegram, heartbeat, cron, dashboard bila aktif
+neko run "ringkas README.md"
+printf '%s\n' "cek status project ini" | neko run
+neko run --json "daftar file di workspace"
 ```
 
-Tugas satu kali tanpa membuka chat:
-
-```sh
-neko run "ringkas file README.md"
-printf '%s\n' "cek status proyek ini" | neko run
-neko run --json "buat daftar file di workspace"
-```
-
-## Antarmuka terminal
-
-Pada terminal interaktif, `neko` masuk ke TUI full-screen memakai alternate
-screen. Riwayat shell tidak dicampur ke area chat dan kembali seperti semula
-setelah keluar.
+Chat membuka TUI full-screen di alternate screen. Riwayat shell tidak tercampur dan kembali utuh saat keluar.
 
 ```text
 ────────────────────────────────
 NEKO AGENT  v1.4.1 · sesi utama
 ────────────────────────────────
-Area chat yang dapat di-scroll
+Area chat, bisa scroll
 
 ────────────────────────────────
 neko › ketik pesan...
 ────────────────────────────────
-model · Campuran · baterai · token
+model · Mixed · baterai · token
 ```
 
-- Garis atas dan judul menjadi penanda sudah masuk NekoAgent.
-- Prompt berada di atas statusline dan dipisahkan garis.
-- Statusline menampilkan model, mode gateway, baterai, token, dan penanda
-  `/over` bila aktif, menyesuaikan lebar layar.
-- Tampilan berwarna, mendukung resize, editor kursor tengah, riwayat
-  input, autocomplete slash command, paste multi-baris, streaming jawaban,
-  kartu tool ringkas, dan notifikasi rapi satu gaya.
-- `NO_COLOR` dihormati. Mode non-TTY memakai keluaran teks biasa.
-- Sesi terakhir dilanjutkan otomatis; `/new` memulai sesi baru.
+Sesi terakhir dilanjutkan sendiri. `/new` memulai sesi baru. Editor mendukung kursor di tengah baris, riwayat input, autocomplete slash command, dan paste multi-baris. Jawaban tampil streaming. Tool call tampil satu baris dengan durasinya. `NO_COLOR` mematikan warna. Output non-TTY teks polos.
 
-## Dukungan provider dan model
+Aksi berisiko minta izin dulu: izinkan sekali, izinkan selamanya untuk perintah persis itu, atau tolak. `/over` menghentikan prompt izin sampai kamu menjalankan `/over off` atau keluar. Statusline menunjukkan saat aktif. Tidak pernah tersimpan ke config. `/permissions` menampilkan izin selamanya dan mencabutnya.
 
-NekoAgent tidak punya provider bawaan dan tidak punya gateway pilihan.
-Endpoint mana pun yang berbicara salah satu protokol yang didukung dapat
-diatur dengan base URL, API key, dan model milik pengguna:
+Slash command: `/new`, `/session [id-prefix]`, `/model [name]`, `/over [off]`, `/permissions`, `/learn`, `/status`, `/stop`, `/retry`, `/settings`, `/skills`, `/memory`, `/cron`, `/logs`, `/doctor`, `/browser resume`, `/exit`.
 
-- Empat protokol: OpenAI Chat Completions, OpenAI Responses, Anthropic
-  Messages, dan Gemini GenerateContent.
-- Lebih dari satu provider dengan peran `brain`, `judge`, `vision`,
-  `transcription`, `tts`, `embedding`, dan `fallback`.
-- Kemampuan streaming, tool-calling, vision, transkripsi, TTS, dan
-  embedding bersifat sadar kemampuan, masing-masing dapat diatur `auto`,
-  `true`, atau `false`. Fitur yang bergantung provider hanya bekerja bila
-  provider benar-benar mendukungnya.
-- Daftar model diambil dari provider; model dapat diganti dari setup, CLI,
-  atau `/model` tanpa menghapus sesi.
-- Probe membedakan konfigurasi tersimpan dari model yang terbukti jalan.
-- Fallback hanya pada batas aman, bukan di tengah tool-call yang belum
-  selesai.
+## Provider dan model
 
-## Tools, memori, skill, learning, dan browser
+Empat protokol: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent. Beberapa provider bisa didaftarkan dengan peran brain, judge, vision, transcription, tts, embedding, fallback.
 
-### Tools agent
+Streaming, tool calling, vision, transcription, TTS, dan embedding tergantung provider dan model pilihanmu. Tiap kemampuan bisa diatur `auto`, `true`, atau `false`. Probe melaporkan yang terbukti. `/model` mengganti model tanpa menghapus sesi. Fallback ke provider lain terjadi antar turn, tidak di tengah tool call.
 
-- Loop agent dengan streaming, intent log, interrupt per tugas, dan state
-  yang dapat dilanjutkan setelah proses berhenti atau dibunuh Android.
-- Tools shell, file, git, web fetch, web search, browser, MCP, LSP,
-  subagent, dan Termux:API.
-- Workspace otomatis di `~/.nekoagent/workspace` bila tidak diatur lain.
-- Approval terikat aksi yang ditampilkan. Izin selamanya berlaku untuk
-  perintah persis dan dapat dicabut melalui `/permissions`.
-- Argumen tool diredaksi sebelum ditampilkan di CLI atau Telegram.
-- Subagent hanya menerima irisan terbatas tools dari parent.
-- Recipe YAML dan impor TOML untuk alur kerja yang dapat dipakai ulang.
+## Tools
 
-### Memori, skill, dan learning
+Shell, file, git, web fetch, web search, browser, MCP, LSP, subagent, Termux:API. Workspace di `~/.nekoagent/workspace` kecuali kamu mengatur path lain.
 
-- Memori core, recall, dan archival dalam Markdown serta SQLite FTS5,
-  dengan embedding provider opsional.
-- File core yang hash-nya berubah tidak dimuat sampai ditinjau dan
-  disetujui melalui `neko memory approve-core`.
-- Pencarian memori dibatasi scope pemilik. Penghapusan kosong ditolak dan
-  penghapusan massal memerlukan konfirmasi.
-- Skill berupa folder `SKILL.md`, dipin hash, dan masuk review bila
-  berubah. Skill baru hanya aktif setelah persetujuan eksplisit melalui
-  `neko skills approve <nama>`.
-- Learning berjalan di luar jalur jawaban langsung untuk tugas kompleks,
-  gagal, dikoreksi, atau diminta eksplisit. Refleksi latar memperhatikan
-  idle, charging, baterai, dan anggaran token.
-- Kode kandidat adalah proposal yang menunggu persetujuan manusia; patch,
-  Cargo, dan binary tidak pernah dieksekusi otomatis.
-- Learning juga dapat dipicu dari chat dengan `/learn` atau frasa seperti
-  `pelajari itu`. Proposal hanya dipromosikan bila eval terhadap proposal
-  nyata lulus, dan skill baru tetap memerlukan review manusia.
+Izin terikat aksi persis yang ditampilkan. Argumen tool diredaksi sebelum tampil di CLI atau Telegram. Subagent hanya menerima sebagian tool parent, tidak pernah lebih. Recipe format YAML, impor TOML.
 
-### Browser
+State di SQLite dengan intent log. Kalau Android membunuh proses di tengah tugas, tugas dilanjutkan dari state tercatat, bukan mengulang aksi yang hasilnya tidak diketahui. `/stop` menghentikan tugas yang jalan.
 
-Urutan browsing yang dirancang:
+## Memory, skill, learning
 
-1. Fetch internal untuk halaman statis.
-2. Obscura sebagai browser utama yang dituju untuk JavaScript dan
-   interaksi umum.
-3. Chromium headless melalui CDP sebagai browser kedua.
-4. Firefox atau browser eksternal sebagai cadangan bila dikonfigurasi.
+Memory tiga lapis: core, recall, archival. File Markdown plus SQLite FTS5. Embedding provider opsional. Pencarian hanya mengembalikan scope pemiliknya. Hapus dengan query kosong ditolak. Hapus massal minta konfirmasi. File core memory yang berubah di disk tidak dimuat lagi sampai kamu menyetujuinya dengan `neko memory approve-core`.
 
-Browser memiliki sesi per pemilik, idle-close, batas tab, profil ephemeral
-secara bawaan, snapshot halaman, screenshot terkunci ke workspace, dan
-serah terima manusia untuk CAPTCHA, 2FA, pembayaran, atau login sensitif.
-Hanya manusia yang dapat melanjutkan melalui `/browser resume`.
+Skill adalah folder berisi `SKILL.md`, di-hash-pin. Skill baru atau berubah menunggu review dan hanya aktif setelah `neko skills approve <name>`.
 
-Binary Obscura Android belum terbukti berjalan dan lulus contract test di
-perangkat, jadi perlakukan jalur itu sebagai belum terverifikasi sampai ada
-bukti perangkat. Sampai saat itu, browsing dapat jatuh ke Chromium atau
-fetch internal dan `neko doctor` melaporkan keadaannya.
+Learning tidak jalan saat kamu menunggu jawaban. Tugas kompleks, gagal, atau dikoreksi mengantrekan refleksi. Refleksi jalan belakangan saat agent idle, HP charging atau baterai cukup, dan anggaran token mengizinkan. Bisa juga diminta langsung: `/learn`, atau bilang `pelajari itu` di chat. Proposal hanya dipromosikan kalau eval terhadap proposal nyata lulus. Skill baru tetap butuh persetujuanmu. Candidate code adalah proposal untuk kamu baca. Tidak pernah dikompilasi atau dijalankan otomatis.
 
-## Operasi Telegram dan gateway
+## Browser
 
-- Long polling Telegram, inbox persisten, allowlist, kebijakan grup,
-  streaming status, approval, dan perintah chat pilihan (`/model`,
-  `/session`, `/over`, `/learn`, `/stop`).
-- Mode gateway **Andal**, **Hemat**, dan **Campuran**; Campuran adalah
-  default.
-- Heartbeat dan cron memperhatikan baterai, quiet hours, lease scheduler,
-  antrean offline, dan batas proses Android.
-- Gateway memakai lock (flock) agar tidak berjalan ganda.
-- Dashboard web lokal opsional, hanya loopback, dengan token/sesi dan
-  perlindungan CSRF.
+Urutannya: fetch internal untuk halaman statis, Obscura untuk halaman JavaScript, Chromium headless lewat CDP, lalu Firefox atau browser eksternal bila diatur.
 
-Dukungan Telegram sudah diimplementasikan dan diuji dengan mock, tetapi
-belum tervalidasi end-to-end dengan bot nyata di HP fisik. Perlakukan
-operasi Telegram langsung sebagai belum terverifikasi sampai pengujian itu
-ada.
+Sesi per pemilik. Browser menutup saat idle. Profil ephemeral secara default. Screenshot hanya bisa ditulis di dalam workspace. CAPTCHA, 2FA, pembayaran, dan login sensitif diserahkan ke kamu, dan hanya kamu yang bisa melanjutkan dengan `/browser resume`. Snapshot tidak memuat nilai password.
 
-## Referensi CLI dan slash command
+Obscura di Android belum terbukti. Lihat Keterbatasan.
+
+## Telegram dan gateway
+
+Long polling dengan inbox persisten, allowlist, kebijakan grup, status streaming, approval, dan perintah chat (`/model`, `/session`, `/over`, `/learn`, `/stop`). `/over` di Telegram berlaku per user yang diizinkan.
+
+Mode gateway: Reliable, Battery saver, Mixed. Default-nya Mixed. Heartbeat dan cron memperhitungkan baterai, quiet hours, lease scheduler, antrean offline, dan batas proses Android. Flock menjaga gateway tidak jalan dobel. Dashboard opsional hanya bind loopback dan butuh auth dengan proteksi CSRF.
+
+Telegram di HP nyata belum terbukti. Lihat Keterbatasan.
+
+## Perintah
 
 ```text
 neko                         Chat/TUI interaktif
-neko run "perintah"          Satu tugas headless
+neko run "command"           Satu tugas headless
 neko setup                   Setup provider dan Telegram
 neko config [show|path]      Konfigurasi aktif atau path config
-neko provider list|add|test  Kelola dan uji custom provider
+neko provider list|add|test  Kelola dan tes custom provider
 neko model                   Lihat atau ganti model aktif
 neko gateway start|stop|restart|status
 neko doctor [--active|--deep]
@@ -335,133 +136,87 @@ neko logs [--errors] [--follow] [--component X] [--task ID] [--session ID]
 neko sessions
 neko tasks
 neko cron list|add|remove
-neko skills list|show|test|approve <nama>
-neko memory search|show|forget <kata> [--yes]|approve-core
+neko skills list|show|test|approve <name>
+neko memory search|show|forget <word> [--yes]|approve-core
 neko mcp list|add|test|unfreeze <server> <hash>
 neko browser status|doctor
 neko eval [suite]
 neko backup [--out path] [--include-secrets] [--passphrase PASSPHRASE]
-neko restore <arsip> [--dry-run] [--passphrase PASSPHRASE]
+neko restore <archive> [--dry-run] [--passphrase PASSPHRASE]
 neko update [--check] [--channel URL] [--allow-downgrade]
 neko version
 ```
 
-Slash command chat: `/new`, `/session [awalan-id]`, `/model [nama]`,
-`/over [off]`, `/permissions`, `/learn`, `/status`, `/stop`, `/retry`,
-`/settings`, `/skills`, `/memory`, `/cron`, `/logs`, `/doctor`,
-`/browser resume`, `/exit`.
+Detail: [docs/CLI.md](docs/CLI.md).
 
-Secara bawaan aksi berisiko meminta izin di chat: izinkan sekali, izinkan
-selamanya untuk perintah persis tersebut, atau tolak. `/over` melewati
-permintaan izin selama aktif; penandanya tampil di statusline, keadaannya
-hanya hidup di sesi/proses berjalan dan tidak disimpan permanen, dan
-`/over off` mengembalikan mode izin normal. Di Telegram, `/over` berlaku
-per pengguna yang diizinkan.
-
-Detail lengkap ada di [docs/CLI.md](docs/CLI.md).
-
-## Tata letak data dan model keamanan
-
-State bawaan berada di `~/.nekoagent`:
+## Data dan keamanan
 
 ```text
 ~/.nekoagent/
-├── config.toml          Pengaturan non-rahasia
+├── config.toml          Pengaturan non-secret
 ├── secrets.toml         Secret, mode 0600
-├── state.sqlite         Sesi, tugas, intent, memori, state runtime
-├── workspace/           Workspace kerja otomatis
-├── memory/              Memori Markdown
-├── skills/              Skill terpasang dan menunggu review
+├── state.sqlite         Sesi, tugas, intent, memory, state runtime
+├── workspace/           Workspace kerja
+├── memory/              Memory Markdown
+├── skills/              Skill, termasuk yang menunggu review
 ├── recipes/             Recipe
 ├── artifacts/           Artefak tugas
 ├── snapshots/           Snapshot pemulihan
 └── logs/                Log terstruktur
 ```
 
-- Secret terpisah dari konfigurasi biasa di `secrets.toml` dan diredaksi
-  sebelum log/notifikasi, termasuk kata sandi dan passphrase.
-- Aksi berisiko meminta izin kecuali `/over` aktif atau izin selamanya
-  diberikan untuk perintah persis tersebut.
-- Pembacaan secret melalui ekspansi shell, sweep file, dan git diff yang
-  berpotensi membocorkan secret wajib meminta izin kecuali `/over` aktif.
-- Definisi tool MCP dipin hash; perubahan dibekukan sampai dicairkan
-  manual dengan hash yang sudah ditinjau.
-- Skill berubah masuk review dan tidak aktif sendiri.
-- Browser per pemilik, handoff hanya dilanjutkan manusia, snapshot tidak
-  memuat nilai password.
-- Backup berupa arsip `tar.gz` dengan manifest dan hash; secret hanya ikut
-  bila diminta eksplisit, dengan enkripsi passphrase opsional. Restore
-  memakai staging dan rollback, menolak file di luar manifest, menghapus
-  izin selamanya dari arsip, membersihkan WAL lama, mem-pause cron, dan
-  tidak menimpa secret aktif diam-diam atau menghidupkan secret arsip,
-  cron aktif, dan antrean lama.
-- Dashboard hanya loopback dan memerlukan autentikasi.
-- Logging JSONL terstruktur mencatat error sistem sampai chat dengan
-  komponen, kode stabil, trace, task, dan session. Log mentah tidak
-  dicetak ke chat; detail tersedia melalui `neko logs`.
+Secret tetap di `secrets.toml` dan diredaksi dari log dan notifikasi, termasuk passphrase. Membaca secret lewat expansion shell, sweep file, atau git diff minta izin kecuali `/over` aktif. Definisi tool MCP di-hash-pin. Kalau definisi berubah, tool membeku sampai kamu mencairkannya dengan hash yang sudah kamu review.
 
-**Ini bukan sandbox.** NekoAgent berjalan dengan hak pengguna Termux yang
-sama seperti shell dan tools yang dipanggilnya. Approval adalah gerbang
-kebijakan aplikasi, bukan sandbox sistem operasi atau isolasi container.
-Gunakan `/over` dan izin selamanya hanya bila mempercayai tugas serta model
-yang dipakai.
+Backup berupa `tar.gz` dengan manifest dan hash. Secret hanya ikut kalau kamu minta, dengan enkripsi passphrase opsional. Restore men-stage file dulu dan rollback bila gagal. File di luar manifest ditolak, izin selamanya dari arsip dibuang, WAL lama dibersihkan, cron di-pause, dan secret arsip, cron aktif, serta antrean lama tidak dihidupkan lagi.
 
-## Perilaku Android dan batas operasional
+Log JSONL terstruktur dengan komponen, kode error, trace, task, dan session. Baris log mentah tidak dicetak ke chat. Baca dengan `neko logs`.
 
-- Deteksi Termux/Android, keadaan baterai, wake-lock, kesadaran phantom
-  process, process budget, notifikasi, dan membuka URL melalui Termux:API.
-- `neko doctor` memeriksa konfigurasi, provider, Telegram, SQLite,
-  storage, browser, Android/Termux, baterai, phantom process, update, dan
-  bagian belum diatur. Bagian yang dilewati dilaporkan belum diatur, bukan
-  disamarkan sebagai berhasil.
-- Desain update terverifikasi memakai manifest Ed25519, signer terpin,
-  checksum, anti-downgrade, pemasangan atomik, health check, dan rollback.
-  Channel serta public key signer harus diatur pengguna sebelum dapat
-  dipakai.
-- Android dapat menunda heartbeat/cron, membunuh proses latar, atau
-  membatasi proses anak melalui Doze dan phantom process killer. Mode
-  gateway menyesuaikan perilaku terhadap baterai dan batas proses, tetapi
-  tidak ada mode yang menjanjikan proses selalu hidup seperti server di HP.
+Ini bukan sandbox. NekoAgent jalan sebagai user Termux kamu, sama seperti shell dan tool yang dipanggilnya. Prompt izin adalah cek kebijakan di dalam aplikasi, bukan isolasi OS. Pakai `/over` hanya kalau kamu percaya tugas dan modelnya.
 
-## Status pengujian dan batas yang diketahui
+## Batas Android
 
-v1.4.1 melalui test reproduksi, review independen, smoke PTY provider mock,
-GitHub Actions, serta verifikasi binary dan checksum rilis. Rincian ada di
-[CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md) dan
-[CHANGELOG.md](CHANGELOG.md).
+`neko doctor` mengecek konfigurasi, provider, Telegram, SQLite, storage, browser, Android dan Termux, baterai, phantom process, update, dan bagian yang kamu skip. Bagian yang di-skip dilaporkan belum diatur.
 
-- **Telegram nyata belum diuji end-to-end di HP.** Jalur Telegram diuji
-  melalui kode, test, dan mock, tetapi belum dibuktikan menyeluruh dengan
-  bot dan perangkat nyata.
-- **Obscura Android belum diuji end-to-end di HP.** Integrasi serta
-  pipeline build/spike tersedia, tetapi binary Obscura Android belum
-  terbukti berjalan dan lulus contract test di perangkat. Sampai bukti itu
-  ada, browsing dapat jatuh ke Chromium atau fetch internal dan doctor
-  melaporkan keadaannya.
-- **Eksekusi latar Android bersifat best-effort.** Doze, pembunuhan proses,
-  dan batas phantom process dapat menunda atau menghentikan heartbeat,
-  cron, dan kerja latar lain.
-- **Approval bukan sandbox sistem operasi**, seperti dijelaskan di model
-  keamanan di atas.
-- Fitur yang bergantung provider (vision, transkripsi, TTS, embedding,
-  tool calling) hanya bekerja bila provider dan model yang diatur
-  benar-benar mendukungnya; probe melaporkan yang terbukti, bukan yang
-  tersimpan.
+Update memakai manifest bertanda tangan Ed25519 dengan signer ter-pin, checksum, anti-downgrade, install atomik, health check, dan rollback. Channel dan public key signer harus kamu atur dulu sebelum bisa dipakai.
 
-## Dokumentasi
+Doze, pembunuhan proses, dan phantom process killer bisa menunda heartbeat dan cron atau menghentikan kerja latar sama sekali. Mode gateway menyesuaikan baterai dan batas proses. Tidak ada mode yang membuat HP berperilaku seperti server.
 
-- [docs/CLI.md](docs/CLI.md) — perintah, slash command, setup
-  non-interaktif, doctor, backup/restore/update, kode keluar.
-- [docs/CONFIG.md](docs/CONFIG.md) — konfigurasi provider, tools, browser,
-  Telegram, gateway, memory, learning, dashboard, update, logging, MCP,
-  LSP, dan multi-agent.
-- [docs/LOGGING.md](docs/LOGGING.md) — format log, rotasi, redaksi.
-- [CHANGELOG.md](CHANGELOG.md) — riwayat perubahan.
-- [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md) — bukti perbaikan dan sisa
-  pengujian v1.4.1.
-- [README.md](README.md) — dokumen ini dalam bahasa Inggris.
+## Keterbatasan
 
-## Build dari sumber
+- Telegram nyata belum diuji end-to-end di HP fisik. Jalur kodenya tercakup test dan mock. Itu tidak sama dengan bot hidup di perangkat.
+- Obscura di Android belum terbukti di perangkat. Integrasi dan pipeline build-nya ada. Binary Android-nya belum lulus contract test di hardware. Browsing bisa jatuh ke Chromium atau fetch, dan `neko doctor` menyebutkan yang mana.
+- Kerja latar sifatnya best-effort. Android yang memutuskan.
+- Izin bukan sandbox OS.
+- Vision, transcription, TTS, embedding, dan tool calling hanya jalan kalau provider dan model kamu mendukungnya.
+
+v1.4.1 melewati test reproduksi, review independen, smoke PTY provider mock, GitHub Actions, dan verifikasi checksum rilis. Buktinya: [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md), [CHANGELOG.md](CHANGELOG.md).
+
+## Arsitektur
+
+```text
+CLI/TUI ───────┐
+Telegram ──────┼──> Agent loop ──> Custom provider (endpoint kamu)
+Cron/heartbeat ┘        │
+                        ├── Tools, browser, MCP, LSP, subagent
+                        ├── Memory, skills, learning, eval
+                        └── SQLite state, intent log, scheduler
+
+Gateway ──> Telegram polling, heartbeat, cron, dashboard opsional
+Doctor ───> Konfigurasi, provider, storage, browser, Android
+```
+
+Modul di `src/`: `agent.rs` loop, approval, interrupt, subagent. `provider.rs` protokol dan probing. `tools.rs` definisi tool dan kebijakan izin. `ui.rs` dan `setup.rs` TUI dan setup. `telegram.rs` dan `scheduler.rs` gateway, cron, heartbeat. `memory.rs`, `skills.rs`, `learning.rs`. `browser.rs` dan `mcp.rs` browser CDP, MCP, LSP. `store.rs` SQLite. `backup.rs`, `doctor.rs`, `dashboard.rs`, `log.rs`.
+
+## Dokumen
+
+- [docs/CLI.md](docs/CLI.md): perintah, slash command, setup non-interaktif, doctor, backup, restore, update, exit code.
+- [docs/CONFIG.md](docs/CONFIG.md): provider, tools, browser, Telegram, gateway, memory, learning, dashboard, update, logging, MCP, LSP, multi-agent.
+- [docs/LOGGING.md](docs/LOGGING.md): format log, rotasi, redaksi.
+- [CHANGELOG.md](CHANGELOG.md)
+- [CHECKLIST-v1.4.1.md](CHECKLIST-v1.4.1.md)
+- [README.md](README.md): dokumen ini dalam bahasa Inggris.
+
+## Build dari source
 
 ```sh
 cargo build --release
@@ -470,20 +225,10 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Binary host berada di `target/release/neko`.
+Binary host: `target/release/neko`. Rilis Android target `aarch64-linux-android` API 24, NDK r28, alignment halaman 16 KB. Workflow di [`.github/workflows/build.yml`](.github/workflows/build.yml) menjalankan build dan test x86_64, cross-build ARM64, checksum, SBOM sederhana, dan GitHub Releases untuk tag `v*`.
 
-Rilis Android target `aarch64-linux-android` API 24 dengan Android NDK r28
-dan alignment halaman 16 KB. Konfigurasi persis ada di
-[`.github/workflows/build.yml`](.github/workflows/build.yml). Workflow yang
-sama menjalankan build/test x86_64, cross-build ARM64, checksum, SBOM
-sederhana, dan GitHub Release untuk tag `v*`.
-
-Pipeline Obscura Android terpisah tersedia melalui
-`scripts/build-obscura-android.sh` dan `scripts/spike-obscura.sh`. Keduanya
-gerbang bukti sidecar, bukan bukti Obscura Android sudah lulus di perangkat.
+`scripts/build-obscura-android.sh` dan `scripts/spike-obscura.sh` adalah pipeline Obscura Android. Keduanya gerbang bukti, bukan bukti Obscura jalan di HP.
 
 ## Lisensi
 
-Metadata paket di `Cargo.toml` menyatakan lisensi **MIT**. Repositori ini
-belum memuat file `LICENSE` dengan teks lisensi lengkap, jadi perlakukan
-ketentuan persisnya sebagai belum terdokumentasi penuh di sini.
+`Cargo.toml` menyatakan MIT. Belum ada file `LICENSE` di repo, jadi teks lengkap ketentuannya belum terdokumentasi di sini.
