@@ -114,4 +114,9 @@ escape warna, setup paste tidak menggantung).
 - P3.8 beres terbukti: v14 p38/p39 status line + wording doctor.
 - P3.9 beres terbukti: v14 p38/p39 metrics completed, goal teredaksi,
   settings marker bisa mematikan.
-Release/Actions/trio publik: diisi sesudah push dan tag v1.4.0.
+Release/Actions/trio publik: main cc50c9f dan tag v1.4.0 terpush;
+Actions main 50387872785 dan tag 50387875994 completed success
+(build+test x86_64, cross aarch64 API24, GitHub Release; Obscura
+skipped). Trio publik terverifikasi: install.sh raw main terbaca,
+release binary ARM64 aarch64 6.127.456 byte, sha256sum -c OK
+(816aa735...c8477).
