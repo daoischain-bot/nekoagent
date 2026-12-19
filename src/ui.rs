@@ -952,18 +952,37 @@ impl Spinner {
                 let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut i = 0;
                 while !stop2.load(Ordering::SeqCst) {
-                    print!(
-                        "\r{} {} {:.1}s",
-                        cyan(frames[i % frames.len()]),
-                        gray(&label),
-                        start.elapsed().as_secs_f32()
-                    );
-                    let _ = std::io::stdout().flush();
+                    if tui_active() {
+                        if let Ok(mut t) = TUI.lock() {
+                            t.spinner = Some(format!(
+                                "{} {} {:.1}s",
+                                frames[i % frames.len()],
+                                label,
+                                start.elapsed().as_secs_f32()
+                            ));
+                        }
+                        redraw_tui(None);
+                    } else {
+                        print!(
+                            "\r{} {} {:.1}s",
+                            cyan(frames[i % frames.len()]),
+                            gray(&label),
+                            start.elapsed().as_secs_f32()
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
                     i += 1;
                     std::thread::sleep(Duration::from_millis(90));
                 }
-                print!("\r\x1b[K");
-                let _ = std::io::stdout().flush();
+                if tui_active() {
+                    if let Ok(mut t) = TUI.lock() {
+                        t.spinner = None;
+                    }
+                    redraw_tui(None);
+                } else {
+                    print!("\r\x1b[K");
+                    let _ = std::io::stdout().flush();
+                }
             }))
         } else {
             None
@@ -1076,71 +1095,6 @@ impl Default for LineEditor {
     }
 }
 
-/// Frame editor di alt-screen: prompt satu baris tetap (rows-2), teks
-/// panjang digeser horizontal, statusline (rows-1, rows) digambar ulang
-/// tiap redraw. Redraw lama memakai ESC[J dari baris prompt yang
-/// menghapus statusline di bawahnya; frame ini tidak pernah menghapus
-/// ke bawah prompt.
-pub fn editor_frame_alt(
-    rows: usize,
-    width: usize,
-    prompt_str: &str,
-    buf: &[char],
-    cursor: usize,
-    status: &str,
-) -> String {
-    let rows = rows.max(8);
-    let w = width.max(10);
-    let text: String = buf
-        .iter()
-        .map(|c| match c {
-            '\n' => '⏎',
-            '\t' => ' ',
-            c => *c,
-        })
-        .collect();
-    let prompt_w = visible_len(prompt_str);
-    let avail = w.saturating_sub(prompt_w).max(1);
-    let chars: Vec<char> = text.chars().collect();
-    let cur_w: usize = chars[..cursor.min(chars.len())]
-        .iter()
-        .map(|c| char_width(*c))
-        .sum();
-    // Jendela horizontal: kursor selalu terlihat.
-    let mut start = 0usize;
-    let mut start_w = 0usize;
-    while cur_w - start_w >= avail && start < chars.len() {
-        start_w += char_width(chars[start]);
-        start += 1;
-    }
-    let mut shown = String::new();
-    let mut shown_w = 0usize;
-    for c in &chars[start..] {
-        let cw = char_width(*c);
-        if shown_w + cw > avail {
-            break;
-        }
-        shown.push(*c);
-        shown_w += cw;
-    }
-    let mut sl = status.lines();
-    let s1 = sl.next().unwrap_or("");
-    let s2 = sl.next().unwrap_or("");
-    let col = prompt_w + (cur_w - start_w);
-    format!(
-        "\x1b[{};1H\x1b[K{}{}\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b[{};{}H",
-        rows - 2,
-        prompt_str,
-        shown,
-        rows - 1,
-        s1,
-        rows,
-        s2,
-        rows - 2,
-        col + 1
-    )
-}
-
 impl LineEditor {
     pub fn new() -> Self {
         let mut history = Vec::new();
@@ -1217,15 +1171,13 @@ impl LineEditor {
         let mut saved = String::new();
         let mut prev_rows = 1usize;
         let alt = self.alt_screen;
-        let status = self.status.clone();
-        let redraw = move |buf: &[char], cursor: usize, prev_rows: &mut usize| {
+        if alt {
+            tui_set_status(&self.status);
+        }
+        let slash_sel = std::cell::Cell::new(0usize);
+        let redraw = |buf: &[char], cursor: usize, prev_rows: &mut usize| {
             if alt {
-                let (w, rows) = term_size();
-                print!(
-                    "{}",
-                    editor_frame_alt(rows, w, prompt_str, buf, cursor, &status)
-                );
-                let _ = std::io::stdout().flush();
+                redraw_tui(Some((prompt_str, buf, cursor, slash_sel.get())));
                 *prev_rows = 1;
                 return;
             }
@@ -1276,8 +1228,8 @@ impl LineEditor {
                 // Geometri berubah: gambar ulang frame alt-screen +
                 // statusline + prompt pada ukuran baru, buffer utuh.
                 if self.alt_screen {
-                    let (_, rows) = term_size();
-                    print!("{}", resize_frame(rows, &self.status, prompt_str));
+                    tui_set_status(&self.status);
+                    print!("\x1b[2J");
                     let _ = std::io::stdout().flush();
                 }
                 prev_rows = 1;
@@ -1286,14 +1238,23 @@ impl LineEditor {
             }
             match ev {
                 Key::Enter if !paste => {
-                    if self.alt_screen {
-                        let (_, rows) = term_size();
-                        print!("\x1b[{};1H\x1b[K{}", rows.max(8) - 2, prompt_str);
-                    } else {
+                    let cur: String = buf.iter().collect();
+                    let matches = slash_matches(&cur);
+                    let exact = SLASH_COMMANDS.contains(&cur.as_str());
+                    if self.alt_screen && !matches.is_empty() && !exact {
+                        // Enter pada awalan slash melengkapi pilihan list,
+                        // bukan mengirim perintah setengah jadi.
+                        let sel = slash_sel.get().min(matches.len() - 1);
+                        buf = matches[sel].0.chars().collect();
+                        cursor = buf.len();
+                        redraw(&buf, cursor, &mut prev_rows);
+                        continue;
+                    }
+                    if !self.alt_screen {
                         print!("\r\n");
                     }
                     let _ = std::io::stdout().flush();
-                    break Some(buf.iter().collect::<String>());
+                    break Some(cur);
                 }
                 Key::Enter => {
                     buf.insert(cursor, '\n');
@@ -1327,6 +1288,7 @@ impl LineEditor {
                     }
                 }
                 Key::Backspace => {
+                    slash_sel.set(0);
                     if cursor > 0 {
                         cursor -= 1;
                         buf.remove(cursor);
@@ -1361,7 +1323,11 @@ impl LineEditor {
                     }
                 }
                 Key::Up => {
-                    if !self.history.is_empty() {
+                    let cur: String = buf.iter().collect();
+                    let matches = slash_matches(&cur);
+                    if self.alt_screen && !matches.is_empty() {
+                        slash_sel.set(slash_sel.get().saturating_sub(1));
+                    } else if !self.history.is_empty() {
                         let idx = match hist_idx {
                             None => {
                                 saved = buf.iter().collect();
@@ -1376,7 +1342,11 @@ impl LineEditor {
                     }
                 }
                 Key::Down => {
-                    if let Some(i) = hist_idx {
+                    let cur: String = buf.iter().collect();
+                    let matches = slash_matches(&cur);
+                    if self.alt_screen && !matches.is_empty() {
+                        slash_sel.set((slash_sel.get() + 1).min(matches.len() - 1));
+                    } else if let Some(i) = hist_idx {
                         if i + 1 < self.history.len() {
                             hist_idx = Some(i + 1);
                             buf = self.history[i + 1].chars().collect();
@@ -1389,7 +1359,12 @@ impl LineEditor {
                 }
                 Key::Tab => {
                     let cur: String = buf.iter().collect();
-                    if let Some(c) = complete_slash(&cur) {
+                    let matches = slash_matches(&cur);
+                    if self.alt_screen && !matches.is_empty() {
+                        let sel = slash_sel.get().min(matches.len() - 1);
+                        buf = matches[sel].0.chars().collect();
+                        cursor = buf.len();
+                    } else if let Some(c) = complete_slash(&cur) {
                         buf = c.chars().collect();
                         cursor = buf.len();
                     } else if cur.starts_with('/') {
@@ -1409,6 +1384,7 @@ impl LineEditor {
                 Key::PasteStart => paste = true,
                 Key::PasteEnd => paste = false,
                 Key::Char(c) => {
+                    slash_sel.set(0);
                     buf.insert(cursor, c);
                     cursor += 1;
                     if !paste {
@@ -1465,6 +1441,10 @@ extern "C" {
 /// Bersihkan baris terminal berjalan sebelum mencetak pemberitahuan,
 /// supaya sisa teks tidak menimpa baris baru ("halModel aktif: …").
 pub fn clear_line() {
+    if tui_active() {
+        redraw_tui(None);
+        return;
+    }
     if std::io::stdout().is_terminal() {
         print!("\r\x1b[K");
         let _ = std::io::stdout().flush();
@@ -1994,8 +1974,39 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
                 term_width(),
             ))
         ));
-        print!("{}", out);
-        let _ = std::io::stdout().flush();
+        if tui_active() {
+            // Picker sebagai overlay frame, bukan cetakan bebas yang
+            // menimpa prompt/statusline.
+            let mut lines: Vec<String> = vec![cyan(&ellipsize(
+                &format!("Cari model: {}", query),
+                term_width(),
+            ))];
+            let start = sel.saturating_sub(3);
+            for (row, &mi) in hits.iter().enumerate().skip(start).take(6) {
+                let m = &models[mi];
+                let line = model_picker_line(
+                    row == sel,
+                    &display_model(profile, m),
+                    m == current,
+                    term_width(),
+                );
+                lines.push(if row == sel { green(&line) } else { line });
+            }
+            if hits.is_empty() {
+                lines.push("  tidak ada model cocok".to_string());
+            }
+            lines.push(gray(&ellipsize(
+                &format!(
+                    "{} model · ketik cari · ↑↓ pilih · Enter pakai · Esc batal",
+                    models.len()
+                ),
+                term_width(),
+            )));
+            tui_set_overlay(lines);
+        } else {
+            print!("{}", out);
+            let _ = std::io::stdout().flush();
+        }
         prev_lines = 2 + hits.len().clamp(1, 8);
         let ev = read_key(&mut lock)?;
         if ev == Key::Resize {
@@ -2005,7 +2016,12 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
         match ev {
             Key::Enter => {
                 if let Some(&mi) = hits.get(sel) {
-                    print!("\r\n");
+                    if tui_active() {
+                        tui_clear_overlay();
+                        redraw_tui(None);
+                    } else {
+                        print!("\r\n");
+                    }
                     return Some(models[mi].clone());
                 }
             }
@@ -2016,7 +2032,12 @@ pub fn pick_model(models: &[String], current: &str, profile: &str) -> Option<Str
                 sel = 0;
             }
             Key::CtrlC | Key::Escape => {
-                print!("\r\n");
+                if tui_active() {
+                    tui_clear_overlay();
+                    redraw_tui(None);
+                } else {
+                    print!("\r\n");
+                }
                 return None;
             }
             Key::Char(c) => {
@@ -2186,6 +2207,327 @@ pub fn statusline(
     format!("{}\n{}", line1, line2)
 }
 
+// ---------- TUI frame renderer (pemilik transkrip) ----------
+// Frame lama digambar absolut sementara transkrip dicetak bebas ke
+// scroll region. Resize/keyboard di Termux membuat frame lama masuk
+// transkrip dan tercetak berulang tiap turn. Renderer ini memiliki
+// transkrip di memori dan menggambar ulang frame utuh tiap perubahan:
+// header sekali di atas, transkrip scroll di tengah, prompt di atas
+// statusline tetap di bawah. Tidak ada scroll region.
+pub struct TuiState {
+    pub active: bool,
+    pub transcript: Vec<String>,
+    pub partial: bool,
+    pub status: String,
+    pub spinner: Option<String>,
+    pub overlay: Vec<String>,
+}
+static TUI: std::sync::Mutex<TuiState> = std::sync::Mutex::new(TuiState {
+    active: false,
+    transcript: Vec::new(),
+    partial: false,
+    status: String::new(),
+    spinner: None,
+    overlay: Vec::new(),
+});
+pub fn tui_active() -> bool {
+    TUI.lock().map(|t| t.active).unwrap_or(false)
+}
+pub fn tui_set_status(status: &str) {
+    if let Ok(mut t) = TUI.lock() {
+        t.status = status.to_string();
+    }
+}
+pub fn tui_status() -> String {
+    TUI.lock().map(|t| t.status.clone()).unwrap_or_default()
+}
+pub fn tui_set_overlay(lines: Vec<String>) {
+    if let Ok(mut t) = TUI.lock() {
+        t.overlay = lines;
+    }
+    redraw_tui(None);
+}
+pub fn tui_clear_overlay() {
+    if let Ok(mut t) = TUI.lock() {
+        t.overlay.clear();
+    }
+}
+fn tui_append(text: &str, newline: bool) {
+    if let Ok(mut t) = TUI.lock() {
+        let mut first = true;
+        for part in text.split('\n') {
+            if first && t.partial {
+                if let Some(last) = t.transcript.last_mut() {
+                    last.push_str(part);
+                } else {
+                    t.transcript.push(part.to_string());
+                }
+            } else {
+                t.transcript.push(part.to_string());
+            }
+            first = false;
+            t.partial = true;
+        }
+        if newline {
+            t.partial = false;
+        }
+        if t.transcript.len() > 800 {
+            let drop = t.transcript.len() - 800;
+            t.transcript.drain(..drop);
+        }
+    }
+}
+/// Cetak satu baris/blok ke transkrip TUI, atau stdout biasa di luar TUI.
+pub fn out_line(s: String) {
+    if tui_active() {
+        tui_append(&s, true);
+        redraw_tui(None);
+    } else {
+        println!("{}", s);
+    }
+}
+/// Cetak potongan streaming tanpa newline penutup.
+pub fn out_str(s: &str) {
+    if tui_active() {
+        if !s.is_empty() {
+            tui_append(s, false);
+            redraw_tui(None);
+        }
+    } else {
+        print!("{}", s);
+        let _ = std::io::stdout().flush();
+    }
+}
+#[macro_export]
+macro_rules! outln {
+    () => { $crate::ui::out_line(String::new()) };
+    ($($t:tt)*) => { $crate::ui::out_line(format!($($t)*)) };
+}
+#[macro_export]
+macro_rules! out {
+    ($($t:tt)*) => { $crate::ui::out_str(&format!($($t)*)) };
+}
+
+pub const SLASH_INFO: &[(&str, &str)] = &[
+    ("/new", "sesi baru"),
+    ("/status", "status agent"),
+    ("/model", "pilih model"),
+    ("/stop", "hentikan tugas"),
+    ("/retry", "ulang tugas terakhir"),
+    ("/logs", "log error"),
+    ("/doctor", "cek kesehatan"),
+    ("/settings", "pengaturan"),
+    ("/skills", "daftar skill"),
+    ("/memory", "memori"),
+    ("/cron", "jadwal"),
+    ("/permissions", "izin selamanya"),
+    ("/over", "tanpa minta izin"),
+    ("/session", "daftar/pindah sesi"),
+    ("/learn", "pelajari tugas terakhir"),
+    ("/browser", "browser resume"),
+    ("/exit", "keluar"),
+];
+/// Perintah yang cocok dengan awalan yang sedang diketik ("/" = semua).
+pub fn slash_matches(input: &str) -> Vec<(&'static str, &'static str)> {
+    if !input.starts_with('/') || input.contains(' ') {
+        return Vec::new();
+    }
+    SLASH_INFO
+        .iter()
+        .copied()
+        .filter(|(c, _)| c.starts_with(input))
+        .collect()
+}
+fn wrap_ansi_line(s: &str, width: usize) -> Vec<String> {
+    if visible_len(s) <= width {
+        return vec![s.to_string()];
+    }
+    // Pecah per kata bila bisa; token panjang dipecah paksa per sel.
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in s.split(' ') {
+        if visible_len(word) > width {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            let mut rest = word;
+            while visible_len(rest) > width {
+                // potong width sel pertama, sadar ANSI lewat clip tanpa elipsis
+                let mut used = 0usize;
+                let mut cut = rest.len();
+                let mut chars = rest.char_indices().peekable();
+                while let Some((i, c)) = chars.next() {
+                    if c == '\x1b' {
+                        for (_, n) in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&n) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if used + char_width(c) > width {
+                        cut = i;
+                        break;
+                    }
+                    used += char_width(c);
+                }
+                lines.push(rest[..cut].to_string());
+                rest = &rest[cut..];
+            }
+            cur = rest.to_string();
+        } else if cur.is_empty() {
+            cur = word.to_string();
+        } else if visible_len(&cur) + 1 + visible_len(word) <= width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(cur);
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+/// Bangun frame utuh. Murni untuk test: header tepat sekali, prompt di
+/// atas statusline tetap bawah, list slash di atas pemisah prompt.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_lines(
+    rows: usize,
+    width: usize,
+    transcript: &[String],
+    status: &str,
+    prompt_line: &str,
+    slash: &[(&str, &str)],
+    slash_sel: usize,
+    spinner: Option<&str>,
+    overlay: &[String],
+) -> String {
+    let rows = rows.max(10);
+    let w = width.max(10);
+    let title = " NEKO AGENT ";
+    let dashes = w.saturating_sub(visible_len(title) + 2);
+    let header = gray(&ellipsize(&format!("──{}{}", title, "─".repeat(dashes)), w));
+    let sep = gray(&"─".repeat(w));
+    let mut sl = status.lines();
+    let s1 = sl.next().unwrap_or("");
+    let s2 = sl.next().unwrap_or("");
+    // Baris tetap bawah: sep, prompt, sep, status1, status2 = 5.
+    let fixed = 6usize; // header + 5 bawah
+    let mut extra: Vec<String> = Vec::new();
+    if !overlay.is_empty() {
+        extra = overlay.iter().take(8).cloned().collect();
+    } else if !slash.is_empty() {
+        let show = slash.len().min(6);
+        let start = slash_sel.saturating_sub(show - 1).min(slash.len() - show);
+        for (i, (cmd, desc)) in slash.iter().enumerate().skip(start).take(show) {
+            let line = format!("{}  {}", cmd, desc);
+            extra.push(if i == slash_sel {
+                green(&format!("› {}", ellipsize(&line, w.saturating_sub(2))))
+            } else {
+                gray(&format!("  {}", ellipsize(&line, w.saturating_sub(2))))
+            });
+        }
+    }
+    if let Some(sp) = spinner {
+        extra.push(cyan(&ellipsize(sp, w)));
+    }
+    let room = rows.saturating_sub(fixed + extra.len()).max(1);
+    let mut wrapped: Vec<String> = Vec::new();
+    for line in transcript {
+        wrapped.extend(wrap_ansi_line(line, w));
+    }
+    let tail: Vec<&String> = wrapped.iter().rev().take(room).collect();
+    let mut out = String::from("\x1b[H");
+    let mut row = 1usize;
+    let put = |out: &mut String, row: usize, content: &str| {
+        out.push_str(&format!("\x1b[{};1H\x1b[K{}", row, clip_ansi(content, w)));
+    };
+    put(&mut out, row, &header);
+    row += 1;
+    let blank = room - tail.len();
+    for _ in 0..blank {
+        put(&mut out, row, "");
+        row += 1;
+    }
+    for line in tail.iter().rev() {
+        put(&mut out, row, line);
+        row += 1;
+    }
+    for line in &extra {
+        put(&mut out, row, line);
+        row += 1;
+    }
+    put(&mut out, rows - 4, &sep);
+    put(&mut out, rows - 3, prompt_line);
+    put(&mut out, rows - 2, &sep);
+    put(&mut out, rows - 1, s1);
+    put(&mut out, rows, s2);
+    out
+}
+/// Gambar ulang frame. editor = (prompt, buffer, kursor, pilihan slash).
+pub fn redraw_tui(editor: Option<(&str, &[char], usize, usize)>) {
+    let (w, rows) = term_size();
+    let (transcript, status, spinner, overlay) = match TUI.lock() {
+        Ok(t) => {
+            if !t.active {
+                return;
+            }
+            (
+                t.transcript.clone(),
+                t.status.clone(),
+                t.spinner.clone(),
+                t.overlay.clone(),
+            )
+        }
+        Err(_) => return,
+    };
+    let (prompt_line, slash, sel, cursor_col) = match editor {
+        Some((prompt_str, buf, cursor, sel)) => {
+            let text: String = buf
+                .iter()
+                .map(|c| if *c == '\n' { '⏎' } else { *c })
+                .collect();
+            let slash = slash_matches(&text);
+            let prompt_w = visible_len(prompt_str);
+            let avail = w.saturating_sub(prompt_w).max(1);
+            let chars: Vec<char> = text.chars().collect();
+            let cur_w: usize = chars[..cursor.min(chars.len())]
+                .iter()
+                .map(|c| char_width(*c))
+                .sum();
+            let mut start = 0usize;
+            let mut start_w = 0usize;
+            while cur_w - start_w >= avail && start < chars.len() {
+                start_w += char_width(chars[start]);
+                start += 1;
+            }
+            let shown: String = chars[start..].iter().collect();
+            (
+                format!("{}{}", prompt_str, ellipsize(&shown, avail)),
+                slash,
+                sel,
+                prompt_w + (cur_w - start_w) + 1,
+            )
+        }
+        None => (prompt(), Vec::new(), 0, visible_len(&prompt()) + 1),
+    };
+    let frame = frame_lines(
+        rows,
+        w,
+        &transcript,
+        &status,
+        &prompt_line,
+        &slash,
+        sel,
+        spinner.as_deref(),
+        &overlay,
+    );
+    print!("{}\x1b[{};{}H", frame, rows.max(10) - 3, cursor_col.min(w));
+    let _ = std::io::stdout().flush();
+}
+
 /// Masuk TUI full-screen: alternate screen (riwayat shell utuh, kembali
 /// saat keluar), garis atas penanda NEKO AGENT, area scroll chat di
 /// tengah (baris 2..rows-4), garis pemisah + prompt + statusline 2 baris
@@ -2196,52 +2538,12 @@ pub fn alt_screen_enter(rows: usize) -> String {
     let title = " NEKO AGENT ";
     let dashes = w.saturating_sub(visible_len(title) + 2);
     let top = format!("──{}{}", title, "─".repeat(dashes));
-    format!(
-        "\x1b[?1049h\x1b[2J\x1b[H{}\x1b[2;{}r\x1b[2;1H",
-        gray(&ellipsize(&top, w)),
-        rows - 4
-    )
-}
-/// Frame sesudah SIGWINCH: scroll region + garis atas + pemisah +
-/// prompt + statusline digambar ulang pada geometri baru tanpa
-/// menghapus isi area chat (hanya baris tetap yang ditulis ulang).
-pub fn resize_frame(rows: usize, status: &str, prompt_str: &str) -> String {
-    let rows = rows.max(8);
-    let w = term_width();
-    let title = " NEKO AGENT ";
-    let dashes = w.saturating_sub(visible_len(title) + 2);
-    let top = format!("──{}{}", title, "─".repeat(dashes));
-    format!(
-        "\x1b[2;{}r\x1b[1;1H\x1b[K{}{}",
-        rows - 4,
-        gray(&ellipsize(&top, w)),
-        draw_prompt_statusline(rows, prompt_str, status)
-    ) + &format!("\x1b[{};1H", rows - 2)
+    let _ = (rows, top);
+    "\x1b[?1049h\x1b[2J\x1b[H".to_string()
 }
 pub fn alt_screen_exit() -> String {
     // reset scroll region, keluar alternate screen: riwayat shell kembali
     "\x1b[r\x1b[?1049l".to_string()
-}
-/// Gambar ulang prompt + statusline di baris tetap bawah, lalu kembalikan
-/// kursor ke area scroll chat (baris terakhirnya).
-pub fn draw_prompt_statusline(rows: usize, prompt_str: &str, status: &str) -> String {
-    let rows = rows.max(8);
-    let w = term_width();
-    let sep = gray(&"─".repeat(w.min(100)));
-    let mut sl = status.lines();
-    let s1 = sl.next().unwrap_or("");
-    let s2 = sl.next().unwrap_or("");
-    format!(
-        "\x1b7\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b[{};1H\x1b[K{}\x1b8",
-        rows - 3,
-        sep,
-        rows - 2,
-        prompt_str,
-        rows - 1,
-        s1,
-        rows,
-        s2
-    )
 }
 pub struct AltScreen {
     active: bool,
@@ -2252,7 +2554,14 @@ impl AltScreen {
             let (_, rows) = term_size();
             if rows >= 8 {
                 print!("{}", alt_screen_enter(rows));
-                let _ = std::io::stdout().flush();
+                if let Ok(mut t) = TUI.lock() {
+                    t.active = true;
+                    t.transcript.clear();
+                    t.partial = false;
+                    t.spinner = None;
+                    t.overlay.clear();
+                }
+                redraw_tui(None);
                 return AltScreen { active: true };
             }
         }
@@ -2264,40 +2573,42 @@ impl AltScreen {
     /// Kursor ke baris prompt tetap (di atas statusline, dipisah garis).
     pub fn goto_prompt(&self) {
         if self.active {
-            let (_, rows) = term_size();
-            print!("\x1b[{};1H\x1b[K", rows.max(8) - 2);
-            let _ = std::io::stdout().flush();
+            redraw_tui(None);
         }
     }
     /// Kursor kembali ke dasar area scroll chat.
     pub fn goto_scroll_bottom(&self) {
         if self.active {
-            let (_, rows) = term_size();
-            print!("\x1b[{};1H", rows.max(8) - 4);
-            let _ = std::io::stdout().flush();
+            redraw_tui(None);
         }
     }
     /// Gambar ulang frame bila SIGWINCH tercatat; true bila digambar.
     pub fn redraw_if_resized(&self, prompt_str: &str, status: &str) -> bool {
         if self.active && take_resize() {
-            let (_, rows) = term_size();
-            print!("{}", resize_frame(rows, status, prompt_str));
-            let _ = std::io::stdout().flush();
+            let _ = prompt_str;
+            tui_set_status(status);
+            print!("\x1b[2J");
+            redraw_tui(None);
             return true;
         }
         false
     }
     pub fn draw(&self, prompt_str: &str, status: &str) {
         if self.active {
-            let (_, rows) = term_size();
-            print!("{}", draw_prompt_statusline(rows, prompt_str, status));
-            let _ = std::io::stdout().flush();
+            let _ = prompt_str;
+            tui_set_status(status);
+            redraw_tui(None);
         }
     }
 }
 impl Drop for AltScreen {
     fn drop(&mut self) {
         if self.active {
+            if let Ok(mut t) = TUI.lock() {
+                t.active = false;
+                t.spinner = None;
+                t.overlay.clear();
+            }
             print!("{}", alt_screen_exit());
             let _ = std::io::stdout().flush();
         }
@@ -2545,32 +2856,5 @@ mod tests {
         }
         let hard = wrap_hard("/data/data/com.termux/files/home/.nekoagent/skills/", 20);
         assert!(hard.lines().all(|l| visible_len(l) <= 20));
-    }
-    #[test]
-    fn editor_frame_alt_tidak_menghapus_statusline() {
-        let buf: Vec<char> = "hapus semua skill".chars().collect();
-        let f = editor_frame_alt(
-            30,
-            44,
-            "neko › ",
-            &buf,
-            buf.len(),
-            "NEKO v1  mock\nCampuran · utama",
-        );
-        assert!(!f.contains("\x1b[J"), "ESC[J menghapus statusline: {f:?}");
-        assert!(f.contains("NEKO v1"), "statusline baris 1 hilang");
-        assert!(f.contains("Campuran"), "statusline baris 2 hilang");
-        assert!(f.contains("hapus semua skill"));
-        assert!(
-            f.ends_with("\x1b[28;25H"),
-            "kursor harus di baris prompt: {f:?}"
-        );
-        // Teks lebih panjang dari lebar: jendela horizontal, kursor terlihat.
-        let long: Vec<char> = "x".repeat(100).chars().collect();
-        let f2 = editor_frame_alt(30, 44, "neko › ", &long, 100, "a\nb");
-        assert!(
-            f2.ends_with("\x1b[28;45H") || f2.contains("\x1b[28;"),
-            "{f2:?}"
-        );
     }
 }

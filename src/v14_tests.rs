@@ -56,8 +56,38 @@ fn r2_statusline_header_d_dan_alt_screen() {
         assert!(crate::ui::visible_len(line) <= 20, "meluber: {:?}", line);
     }
     assert!(crate::ui::alt_screen_enter(24).contains("\x1b[?1049h"));
-    assert!(crate::ui::alt_screen_enter(24).contains("NEKO AGENT"));
     assert!(crate::ui::alt_screen_exit().contains("\x1b[?1049l"));
+    // Frame renderer: header tepat sekali walau transkrip panjang,
+    // prompt di atas statusline tetap bawah, list slash tampil.
+    let transcript: Vec<String> = (0..50).map(|i| format!("baris {}", i)).collect();
+    let slash = crate::ui::slash_matches("/");
+    assert_eq!(slash.len(), crate::ui::SLASH_INFO.len());
+    assert_eq!(crate::ui::slash_matches("/mo").len(), 1);
+    let frame = crate::ui::frame_lines(
+        30,
+        44,
+        &transcript,
+        "NEKO v1.4.3  model\nCampuran · utama",
+        "neko › /",
+        &slash,
+        0,
+        None,
+        &[],
+    );
+    assert_eq!(
+        frame.matches("NEKO AGENT").count(),
+        1,
+        "header dobel: {:?}",
+        frame
+    );
+    assert!(frame.contains("/new"), "list slash hilang");
+    assert!(
+        frame.contains("\x1b[27;1H"),
+        "prompt bukan baris tetap: {:?}",
+        frame
+    );
+    assert!(frame.contains("\x1b[30;1H"), "statusline bukan baris bawah");
+    assert!(!frame.contains(";26r"), "scroll region lama masih ada");
 }
 
 #[test]

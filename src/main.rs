@@ -46,7 +46,7 @@ fn has_json(args: &[String]) -> bool {
     args.iter().any(|a| a == "--json")
 }
 fn print_json(v: &Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    crate::outln!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
 /// Potong per karakter (aman UTF-8) dengan elipsis, untuk layar sempit.
 fn clip(s: &str, max: usize) -> String {
@@ -194,18 +194,18 @@ fn list_row(icon: &str, title: &str, meta: &str) {
         format!("{} {}", icon, title)
     };
     if meta.is_empty() {
-        println!("{}", clip(&head, w));
+        crate::outln!("{}", clip(&head, w));
     } else if narrow() || head.chars().count() + 2 + meta.chars().count() > w {
-        println!("{}", clip(&head, w));
-        println!("{}", ui::wrap(meta, w, "    "));
+        crate::outln!("{}", clip(&head, w));
+        crate::outln!("{}", ui::wrap(meta, w, "    "));
     } else {
-        println!("{}  {}", head, ui::gray(meta));
+        crate::outln!("{}  {}", head, ui::gray(meta));
     }
 }
 fn empty_state(msg: &str, hint: &str) {
-    println!("{}", ui::gray(msg));
+    crate::outln!("{}", ui::gray(msg));
     if !hint.is_empty() {
-        println!("  {}", ui::cyan(hint));
+        crate::outln!("  {}", ui::cyan(hint));
     }
 }
 /// Status teknis -> bahasa manusiawi.
@@ -376,7 +376,7 @@ fn real_main(args: &[String]) -> i32 {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
     match cmd {
         "version" | "--version" | "-V" => {
-            println!("neko {} (NekoAgent, Termux ARM64)", VERSION);
+            crate::outln!("neko {} (NekoAgent, Termux ARM64)", VERSION);
             0
         }
         "help" | "--help" | "-h" => {
@@ -411,11 +411,11 @@ fn real_main(args: &[String]) -> i32 {
 }
 
 fn print_help() {
-    println!(
+    crate::outln!(
         "NekoAgent v{} — agent AI Termux/ARM, custom provider saja\n",
         VERSION
     );
-    println!("Pemakaian:");
+    crate::outln!("Pemakaian:");
     let rows: [(&str, &str); 25] = [
         (
             "neko / neko chat",
@@ -488,14 +488,16 @@ fn print_help() {
     let w = ui::term_width();
     for (c, d) in rows {
         if narrow() {
-            println!("  {}", clip(c, w.saturating_sub(2)));
-            println!("{}", ui::wrap(d, w, "      "));
+            crate::outln!("  {}", clip(c, w.saturating_sub(2)));
+            crate::outln!("{}", ui::wrap(d, w, "      "));
         } else {
-            println!("  {:55} {}", clip(c, 55), clip(d, w.saturating_sub(59)));
+            crate::outln!("  {:55} {}", clip(c, 55), clip(d, w.saturating_sub(59)));
         }
     }
-    println!("\nTanpa --json semua perintah menampilkan ringkasan manusiawi; --json untuk mesin.");
-    println!("Exit code run: 0 sukses, 2 error user/config, 3 provider/tool, 4 approval ditolak, 5 interupsi, 6 hasil tidak diketahui");
+    crate::outln!(
+        "\nTanpa --json semua perintah menampilkan ringkasan manusiawi; --json untuk mesin."
+    );
+    crate::outln!("Exit code run: 0 sukses, 2 error user/config, 3 provider/tool, 4 approval ditolak, 5 interupsi, 6 hasil tidak diketahui");
 }
 
 fn dispatch(app: &mut App, args: &[String]) -> i32 {
@@ -665,7 +667,7 @@ fn dispatch(app: &mut App, args: &[String]) -> i32 {
 }
 
 fn print_doctor(report: &Value) {
-    println!("{}", ui::green("Doctor NekoAgent"));
+    crate::outln!("{}", ui::green("Doctor NekoAgent"));
     let checks = report
         .get("checks")
         .and_then(|c| c.as_array())
@@ -695,7 +697,7 @@ fn print_doctor(report: &Value) {
         if status == "rusak" || (status == "belum_diatur" && !optional) {
             if let Some(fix) = c.get("perbaikan").and_then(|v| v.as_str()) {
                 if fix != "-" {
-                    println!(
+                    crate::outln!(
                         "{}",
                         ui::wrap(&format!("→ {}", fix), ui::term_width(), "    ")
                     );
@@ -704,7 +706,7 @@ fn print_doctor(report: &Value) {
         }
     }
     if let Some(r) = report.get("ringkasan") {
-        println!(
+        crate::outln!(
             "{}",
             ui::gray(&format!(
                 "{} cek: {} siap · {} rusak · {} belum diatur · {} tidak didukung",
@@ -714,7 +716,7 @@ fn print_doctor(report: &Value) {
     }
     if let Some(k) = report.get("kesimpulan").and_then(|v| v.as_str()) {
         let rusak = report["ringkasan"]["rusak"].as_u64().unwrap_or(0);
-        println!(
+        crate::outln!(
             "{} {}",
             if rusak > 0 {
                 ui::red("✗")
@@ -724,7 +726,7 @@ fn print_doctor(report: &Value) {
             k
         );
     }
-    println!(
+    crate::outln!(
         "{}",
         ui::gray("Detail tiap cek: `neko logs --component doctor`")
     );
@@ -732,7 +734,7 @@ fn print_doctor(report: &Value) {
 
 fn print_eval(title: &str, v: &Value) {
     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-    println!(
+    crate::outln!(
         "{} {} — {}/{} lulus (suite {})",
         if ok { ui::green("✓") } else { ui::red("✗") },
         title,
@@ -761,7 +763,7 @@ fn print_eval(title: &str, v: &Value) {
         }
     }
     if v["judge_used"].as_bool().unwrap_or(false) {
-        println!(
+        crate::outln!(
             "{}",
             ui::gray("Judge provider ikut menilai (sinyal kedua).")
         );
@@ -770,13 +772,13 @@ fn print_eval(title: &str, v: &Value) {
 
 fn print_update(v: &Value) {
     match v["status"].as_str().unwrap_or("") {
-        "terbaru" => println!(
+        "terbaru" => crate::outln!(
             "{} Sudah versi terbaru ({})",
             ui::green("✓"),
             v["current"].as_str().unwrap_or("?")
         ),
         "tersedia" => {
-            println!(
+            crate::outln!(
                 "{} Update tersedia: {} → {}",
                 ui::amber("○"),
                 v["current"].as_str().unwrap_or("?"),
@@ -784,23 +786,23 @@ fn print_update(v: &Value) {
             );
             if let Some(notes) = v["notes"].as_str() {
                 if !notes.is_empty() {
-                    println!("{}", ui::wrap(notes, ui::term_width(), "  "));
+                    crate::outln!("{}", ui::wrap(notes, ui::term_width(), "  "));
                 }
             }
-            println!("  Pasang dengan `neko update`.");
+            crate::outln!("  Pasang dengan `neko update`.");
         }
         "terpasang" => {
-            println!(
+            crate::outln!(
                 "{} Update terpasang: {} → {}",
                 ui::green("✓"),
                 v["current"].as_str().unwrap_or("?"),
                 v["version"].as_str().unwrap_or("?")
             );
             if v["restart_required"].as_bool().unwrap_or(false) {
-                println!("  Restart gateway agar versi baru jalan: `neko gateway restart`");
+                crate::outln!("  Restart gateway agar versi baru jalan: `neko gateway restart`");
             }
         }
-        other => println!("Update: {}", status_label(other)),
+        other => crate::outln!("Update: {}", status_label(other)),
     }
 }
 
@@ -818,7 +820,7 @@ fn cmd_browser(app: &App, args: &[String]) -> i32 {
                 &mut |_, _, _| false,
             );
             if has_json(args) {
-                println!("{}", r.output);
+                crate::outln!("{}", r.output);
             } else if let Ok(v) = serde_json::from_str::<Value>(&r.output) {
                 if v["open"].as_bool().unwrap_or(false) {
                     list_row(
@@ -835,7 +837,7 @@ fn cmd_browser(app: &App, args: &[String]) -> i32 {
                     );
                 }
             } else {
-                println!("{}", r.output);
+                crate::outln!("{}", r.output);
             }
             if r.ok {
                 0
@@ -852,7 +854,7 @@ fn cmd_browser(app: &App, args: &[String]) -> i32 {
                 print_json(&report);
                 return 0;
             }
-            println!("{}", ui::green("Doctor browser"));
+            crate::outln!("{}", ui::green("Doctor browser"));
             list_row(
                 "•",
                 "Mesin utama",
@@ -884,9 +886,9 @@ fn cmd_browser(app: &App, args: &[String]) -> i32 {
             }
             let fixture = &report["cdp_contract_fixture"];
             if fixture["ok"].as_bool().unwrap_or(false) {
-                println!("{} Tes CDP lokal lulus", ui::green("✓"));
+                crate::outln!("{} Tes CDP lokal lulus", ui::green("✓"));
             } else if any_found {
-                println!(
+                crate::outln!(
                     "{} Tes CDP lokal gagal: {}",
                     ui::red("✗"),
                     clip(fixture["error"].as_str().unwrap_or("lihat log"), 100)
@@ -924,11 +926,11 @@ fn cmd_dashboard(app: &App, args: &[String]) -> i32 {
                 );
                 return 2;
             }
-            println!("Dashboard: {}", ui::cyan(&url));
+            crate::outln!("Dashboard: {}", ui::cyan(&url));
             if gateway_running(&app.paths)
                 && dashboard::bind_state(app.cfg.dashboard.port) != "bound"
             {
-                println!(
+                crate::outln!(
                     "{}",
                     ui::amber(
                         "Port dashboard belum terikat — dashboard belum jalan; cek log gateway."
@@ -936,16 +938,16 @@ fn cmd_dashboard(app: &App, args: &[String]) -> i32 {
                 );
             }
             if !gateway_running(&app.paths) {
-                println!(
+                crate::outln!(
                     "{}",
                     ui::amber("Gateway mati — jalankan `neko gateway start` dulu.")
                 );
             }
             if args.iter().any(|a| a == "--open") {
                 if android::open_url(&url) {
-                    println!("Membuka di browser…");
+                    crate::outln!("Membuka di browser…");
                 } else {
-                    println!("Tidak bisa membuka otomatis; salin URL di atas.");
+                    crate::outln!("Tidak bisa membuka otomatis; salin URL di atas.");
                 }
             }
             0
@@ -968,10 +970,10 @@ fn cmd_status(app: &App) -> i32 {
         .map(|p| ui::display_model(&p.name, &p.model))
         .unwrap_or_else(|| "belum diatur".into());
     if narrow() {
-        println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
+        crate::outln!("{} NekoAgent v{}", ui::green("◆"), VERSION);
         list_row("•", "Model", &model);
     } else {
-        println!(
+        crate::outln!(
             "{}",
             ui::header(
                 VERSION,
@@ -1024,7 +1026,7 @@ fn cmd_status(app: &App) -> i32 {
     }
     let unknown = store::unknown_intents(&app.db);
     if !unknown.is_empty() {
-        println!(
+        crate::outln!(
             "{}",
             ui::red(&ui::wrap(
                 &format!(
@@ -1045,11 +1047,11 @@ fn cmd_status(app: &App) -> i32 {
         },
     );
     if !errors.is_empty() {
-        println!("\n{}", ui::red("Error terakhir:"));
+        crate::outln!("\n{}", ui::red("Error terakhir:"));
         for e in &errors {
-            println!("{}", human_log_line(app, e));
+            crate::outln!("{}", human_log_line(app, e));
         }
-        println!(
+        crate::outln!(
             "{}",
             ui::gray(&ui::wrap(
                 "Detail: `neko logs --errors`",
@@ -1087,12 +1089,12 @@ fn human_log_line(app: &App, rec: &LogRecord) -> String {
 fn cmd_config(app: &App, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("path") => {
-            println!("{}", app.paths.config().display());
+            crate::outln!("{}", app.paths.config().display());
             0
         }
         Some("show") | None => match toml::to_string_pretty(&app.cfg) {
             Ok(t) => {
-                print!("{}", t);
+                crate::out!("{}", t);
                 0
             }
             Err(e) => {
@@ -1123,7 +1125,7 @@ fn cmd_config(app: &App, args: &[String]) -> i32 {
 }
 
 fn print_provider_test(p: &config::ProviderCfg, v: &Value) {
-    println!(
+    crate::outln!(
         "{} {} · {}",
         ui::green("◆"),
         ui::green(&p.name),
@@ -1174,7 +1176,7 @@ fn print_provider_test(p: &config::ProviderCfg, v: &Value) {
     }
     if let Some(errors) = v["errors"].as_array() {
         for e in errors {
-            println!(
+            crate::outln!(
                 "{}",
                 ui::wrap(
                     &format!(
@@ -1189,7 +1191,7 @@ fn print_provider_test(p: &config::ProviderCfg, v: &Value) {
         }
     }
     if v["cached"].as_bool().unwrap_or(false) {
-        println!(
+        crate::outln!(
             "{}",
             ui::gray("  (hasil cache; --deep untuk tes ulang penuh)")
         );
@@ -1245,7 +1247,7 @@ fn cmd_provider(app: &mut App, args: &[String]) -> i32 {
             app.cfg.providers.push(p);
             match config::save_config(&app.paths, &app.cfg) {
                 Ok(()) => {
-                    println!("Provider ditambah. Simpan API key di secrets.toml sebagai kunci yang ditunjuk api_key_env, lalu `neko provider test`.");
+                    crate::outln!("Provider ditambah. Simpan API key di secrets.toml sebagai kunci yang ditunjuk api_key_env, lalu `neko provider test`.");
                     0
                 }
                 Err(e) => {
@@ -1336,7 +1338,7 @@ fn set_model_tested(app: &mut App, model: &str) -> i32 {
         return 3;
     }
     let (_saved, proven, msg) = model_save_report(tc);
-    println!("{} {}", msg, ui::cyan(&ui::display_model(&p.name, model)));
+    crate::outln!("{} {}", msg, ui::cyan(&ui::display_model(&p.name, model)));
     if proven {
         0
     } else {
@@ -1353,7 +1355,7 @@ fn parse_manual_model(input: &str) -> Option<String> {
     }
 }
 fn prompt_manual_model(current: &str) -> Option<String> {
-    print!(
+    crate::out!(
         "Ketik model manual (Enter = tetap {}): ",
         if current.is_empty() { "-" } else { current }
     );
@@ -1367,11 +1369,11 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
         return set_model_tested(app, m);
     }
     let Some(p) = app.cfg.provider_for_role("brain").cloned() else {
-        println!("Model belum diatur. Jalankan `neko setup`.");
+        crate::outln!("Model belum diatur. Jalankan `neko setup`.");
         return 2;
     };
     if !std::io::stdin().is_terminal() {
-        println!("{} ({})", ui::display_model(&p.name, &p.model), p.protocol);
+        crate::outln!("{} ({})", ui::display_model(&p.name, &p.model), p.protocol);
         return 0;
     }
     let key = app.secrets.get(&p.api_key_env);
@@ -1380,14 +1382,14 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
         Ok(models) if !models.is_empty() => match ui::pick_model(&models, &p.model, &p.name) {
             Some(model) if model != p.model => set_model_tested(app, &model),
             Some(_) => {
-                println!(
+                crate::outln!(
                     "Model aktif: {}",
                     ui::cyan(&ui::display_model(&p.name, &p.model))
                 );
                 0
             }
             None => {
-                println!(
+                crate::outln!(
                     "Dibatalkan. Model aktif: {}",
                     ui::cyan(&ui::display_model(&p.name, &p.model))
                 );
@@ -1395,11 +1397,11 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
             }
         },
         Ok(_) => {
-            println!("Daftar model kosong dari provider.");
+            crate::outln!("Daftar model kosong dari provider.");
             match prompt_manual_model(&p.model) {
                 Some(m) if m != p.model => set_model_tested(app, &m),
                 _ => {
-                    println!(
+                    crate::outln!(
                         "Model aktif: {}",
                         ui::cyan(&ui::display_model(&p.name, &p.model))
                     );
@@ -1412,7 +1414,7 @@ fn cmd_model(app: &mut App, args: &[String]) -> i32 {
             match prompt_manual_model(&p.model) {
                 Some(m) if m != p.model => set_model_tested(app, &m),
                 _ => {
-                    println!(
+                    crate::outln!(
                         "Model aktif: {}",
                         ui::cyan(&ui::display_model(&p.name, &p.model))
                     );
@@ -1467,9 +1469,9 @@ fn dashboard_token_ok(app: &App) -> bool {
 fn print_gateway_where(app: &App) {
     if let Some(url) = app.cfg.dashboard_url() {
         if dashboard_token_ok(app) {
-            println!("Dashboard: {}", ui::cyan(&url));
+            crate::outln!("Dashboard: {}", ui::cyan(&url));
         } else {
-            println!(
+            crate::outln!(
                 "{}",
                 ui::amber(
                     "Dashboard aktif tapi token belum diatur (min. 12 karakter di secrets.toml) — dashboard tidak dimulai."
@@ -1478,13 +1480,13 @@ fn print_gateway_where(app: &App) {
         }
     }
     if app.cfg.telegram.enabled {
-        println!("Telegram: aktif");
+        crate::outln!("Telegram: aktif");
     }
 }
 
 fn cmd_gateway_start(app: &mut App) -> i32 {
     if gateway_running(&app.paths) {
-        println!(
+        crate::outln!(
             "{} Gateway sudah jalan (pid {}, mode {}).",
             ui::green("●"),
             gateway_pid(&app.paths).unwrap_or(0),
@@ -1595,7 +1597,7 @@ fn cmd_gateway_start(app: &mut App) -> i32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    println!(
+    crate::outln!(
         "{} Gateway jalan (pid {}, mode {}).",
         ui::green("●"),
         pid,
@@ -1608,7 +1610,7 @@ fn cmd_gateway_start(app: &mut App) -> i32 {
 fn cmd_gateway_stop(app: &mut App) -> i32 {
     let Some(pid) = gateway_pid(&app.paths).filter(|p| gateway_alive(*p)) else {
         let _ = std::fs::remove_file(gateway_pid_path(&app.paths));
-        println!("{} Gateway tidak jalan.", ui::gray("○"));
+        crate::outln!("{} Gateway tidak jalan.", ui::gray("○"));
         return 0;
     };
     #[cfg(unix)]
@@ -1635,7 +1637,7 @@ fn cmd_gateway_stop(app: &mut App) -> i32 {
         eprintln!("Gateway (pid {}) tidak mau berhenti.", pid);
         return 3;
     }
-    println!("Gateway dihentikan (pid {}).", pid);
+    crate::outln!("Gateway dihentikan (pid {}).", pid);
     0
 }
 
@@ -1705,7 +1707,7 @@ fn cmd_gateway(app: &mut App, args: &[String]) -> i32 {
                 },
             );
             if !running {
-                println!("  Jalankan dengan `neko gateway start`.");
+                crate::outln!("  Jalankan dengan `neko gateway start`.");
             }
             0
         }
@@ -1744,7 +1746,7 @@ fn run_gateway(app: &mut App) -> i32 {
         format!("gateway mulai mode {}", app.cfg.power.gateway_mode),
     )
     .emit();
-    println!("Gateway jalan (mode {}).", app.cfg.gateway_mode_label());
+    crate::outln!("Gateway jalan (mode {}).", app.cfg.gateway_mode_label());
     print_gateway_where(app);
     // dashboard thread
     if app.cfg.features.dashboard && app.cfg.dashboard.enabled {
@@ -1993,12 +1995,12 @@ fn cmd_logs(app: &App, args: &[String]) -> i32 {
         let mut printed = 0usize;
         for r in &records {
             if json_out {
-                println!("{}", serde_json::to_string(r).unwrap_or_default());
+                crate::outln!("{}", serde_json::to_string(r).unwrap_or_default());
             } else {
-                println!("{}", human_log_line(app, r));
+                crate::outln!("{}", human_log_line(app, r));
                 if let Some(h) = &r.hint {
                     if !h.is_empty() && h != "-" {
-                        println!(
+                        crate::outln!(
                             "{}",
                             ui::wrap(&format!("→ {}", h), ui::term_width(), "    ")
                         );
@@ -2157,15 +2159,15 @@ fn cmd_cron(app: &App, args: &[String]) -> i32 {
                 app.cfg.timezone_offset_ms(),
             ) {
                 Ok(id) => {
-                    println!(
+                    crate::outln!(
                         "{} Jadwal '{}' ditambah ({})",
                         ui::green("✓"),
                         args[1],
                         schedule
                     );
-                    println!("  id {}", ui::gray(&id));
+                    crate::outln!("  id {}", ui::gray(&id));
                     if !gateway_running(&app.paths) {
-                        println!(
+                        crate::outln!(
                             "{}",
                             ui::amber("Gateway mati — jadwal jalan setelah `neko gateway start`.")
                         );
@@ -2184,7 +2186,7 @@ fn cmd_cron(app: &App, args: &[String]) -> i32 {
         Some("remove") => {
             if let Some(id) = args.get(1) {
                 if scheduler::remove_cron(&app.db, id) {
-                    println!("Cron dihapus.");
+                    crate::outln!("Cron dihapus.");
                     0
                 } else {
                     eprintln!("Cron tidak ditemukan.");
@@ -2232,7 +2234,7 @@ fn cmd_skills(app: &App, args: &[String]) -> i32 {
         Some("approve") => match args.get(1) {
             Some(name) => match skills::approve_review(&app.paths, &app.db, name) {
                 Ok(_) => {
-                    println!(
+                    crate::outln!(
                         "{} Skill '{}' disetujui manusia dan aktif.",
                         ui::green("✓"),
                         name
@@ -2252,7 +2254,7 @@ fn cmd_skills(app: &App, args: &[String]) -> i32 {
         Some("show") => match args.get(1) {
             Some(name) => match skills::load(&app.paths, name) {
                 Ok(body) => {
-                    println!("{}", body);
+                    crate::outln!("{}", body);
                     0
                 }
                 Err(e) => {
@@ -2324,13 +2326,13 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
                     "Isi SOUL.md / USER.md / MEMORY.md di folder data, atau chat saja — learning mencatat otomatis.",
                 );
             } else {
-                println!("{}", core);
+                crate::outln!("{}", core);
             }
             0
         }
         Some("approve-core") => match memory::approve_core(&app.db, &app.paths) {
             Ok(n) => {
-                println!(
+                crate::outln!(
                     "{} {} file memori inti disetujui (hash ter-pin).",
                     ui::green("✓"),
                     n
@@ -2366,7 +2368,7 @@ fn cmd_memory(app: &App, args: &[String]) -> i32 {
                     "",
                 );
             } else {
-                println!("{} {} memori dilupakan.", ui::green("✓"), n);
+                crate::outln!("{} {} memori dilupakan.", ui::green("✓"), n);
             }
             0
         }
@@ -2432,7 +2434,7 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
         Some("unfreeze") => match (args.get(1), args.get(2)) {
             (Some(name), Some(hash)) => match mcp::unfreeze_reviewed(&app.db, name, hash) {
                 Ok(()) => {
-                    println!("{} Server MCP '{}' dicairkan; hash yang ditinjau ter-pin. Jalankan discover untuk menyetujui tool lagi.", ui::green("✓"), name);
+                    crate::outln!("{} Server MCP '{}' dicairkan; hash yang ditinjau ter-pin. Jalankan discover untuk menyetujui tool lagi.", ui::green("✓"), name);
                     0
                 }
                 Err(e) => {
@@ -2458,17 +2460,17 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
                             return 0;
                         }
                         if v["frozen"].as_bool().unwrap_or(false) {
-                            println!(
+                            crate::outln!(
                                 "{} Server '{}' DIBEKUKAN: {}",
                                 ui::red("✗"),
                                 name,
                                 v["message"].as_str().unwrap_or("definisi tool berubah")
                             );
-                            println!("  Tinjau perubahan, lalu perbarui pinned_tools_hash untuk mencairkan.");
+                            crate::outln!("  Tinjau perubahan, lalu perbarui pinned_tools_hash untuk mencairkan.");
                             return 3;
                         }
                         let tools = v["tools"].as_array().cloned().unwrap_or_default();
-                        println!(
+                        crate::outln!(
                             "{} Server '{}' jalan — {} tool ditemukan",
                             ui::green("✓"),
                             name,
@@ -2558,9 +2560,10 @@ fn cmd_mcp(app: &mut App, args: &[String]) -> i32 {
             app.cfg.tools.mcp = true;
             match config::save_config(&app.paths, &app.cfg) {
                 Ok(()) => {
-                    println!(
+                    crate::outln!(
                         "MCP server '{}' ditambah. Pinning hash tool: `neko mcp test {}`",
-                        name, name
+                        name,
+                        name
                     );
                     0
                 }
@@ -2623,7 +2626,7 @@ fn cmd_backup(app: &App, args: &[String]) -> i32 {
                 .as_array()
                 .map(|a| a.len())
                 .unwrap_or(0);
-            println!("{} Backup selesai", ui::green("✓"));
+            crate::outln!("{} Backup selesai", ui::green("✓"));
             list_row("•", "File", v["path"].as_str().unwrap_or(""));
             list_row(
                 "•",
@@ -2687,19 +2690,21 @@ fn cmd_restore(app: &App, args: &[String]) -> i32 {
                     return 0;
                 }
                 if dry {
-                    println!(
+                    crate::outln!(
                         "{} Dry-run lulus: {} file terverifikasi, tidak ada yang diubah.",
                         ui::green("✓"),
                         v["files_verified"]
                     );
-                    println!("  Restore sungguhan: `neko restore {}`", f);
+                    crate::outln!("  Restore sungguhan: `neko restore {}`", f);
                 } else {
-                    println!(
+                    crate::outln!(
                         "{} Restore selesai: {} file terverifikasi dan dipulihkan.",
                         ui::green("✓"),
                         v["files_verified"]
                     );
-                    println!("  Restart gateway agar state baru dipakai: `neko gateway restart`");
+                    crate::outln!(
+                        "  Restart gateway agar state baru dipakai: `neko gateway restart`"
+                    );
                 }
                 0
             }
@@ -2738,12 +2743,23 @@ fn approval_prompt(summary: &str, risk: &str, _hash: &str) -> i32 {
         .emit();
         return 0;
     }
-    let _echo = ui::EchoGuard::enter();
-    println!("\n{}", ui::approval_box(summary, risk));
-    print!("{} ", ui::amber("Pilih [1/2/3]:"));
-    let _ = std::io::stdout().flush();
-    let Some(line) = ui::read_line_unbuffered() else {
-        return 0;
+    crate::outln!("\n{}", ui::approval_box(summary, risk));
+    let line = if ui::tui_active() {
+        let mut editor = ui::LineEditor::new();
+        editor.alt_screen = true;
+        editor.status = ui::tui_status();
+        match editor.read_line(&format!("{} ", ui::amber("Pilih [1/2/3]:"))) {
+            Some(l) => l,
+            None => return 0,
+        }
+    } else {
+        let _echo = ui::EchoGuard::enter();
+        crate::out!("{} ", ui::amber("Pilih [1/2/3]:"));
+        let _ = std::io::stdout().flush();
+        let Some(line) = ui::read_line_unbuffered() else {
+            return 0;
+        };
+        line
     };
     let choice = approval_choice(&line);
     LogRecord::new(
@@ -2785,7 +2801,7 @@ impl TurnState {
     fn flush_tail(&mut self) {
         let tail = self.md.finish();
         if !tail.is_empty() {
-            print!("{}", tail);
+            crate::out!("{}", tail);
             let _ = std::io::stdout().flush();
         }
     }
@@ -2804,16 +2820,16 @@ impl TurnState {
         let full = out.text.trim_end();
         if full.is_empty() {
             if shown.is_empty() {
-                println!("{}", ui::gray("(tidak ada jawaban)"));
+                crate::outln!("{}", ui::gray("(tidak ada jawaban)"));
             }
         } else if shown.is_empty() {
             // Provider non-streaming: jawaban belum tampil sama sekali.
-            println!("{}", ui::render_markdown(full));
+            crate::outln!("{}", ui::render_markdown(full));
         } else if full.len() > shown.len() && full.starts_with(shown) {
             // Stream terpotong di tengah: cetak kekurangannya saja.
             let rest = full[shown.len()..].trim_start_matches('\n');
             if !rest.is_empty() {
-                println!("{}", ui::render_markdown(rest));
+                crate::outln!("{}", ui::render_markdown(rest));
             }
         }
         // Selain itu jawaban sudah tampil penuh lewat stream: jangan dobel.
@@ -2866,7 +2882,7 @@ fn make_callbacks_over(
             st.streamed.push_str(d);
             let out = st.md.push(d);
             if !out.is_empty() {
-                print!("{}", out);
+                crate::out!("{}", out);
                 let _ = std::io::stdout().flush();
             }
         }),
@@ -2888,12 +2904,12 @@ fn make_callbacks_over(
                 }
                 "ok" => {
                     let dur = ts.borrow_mut().take().map(|t| t.elapsed());
-                    println!("{}", ui::tool_card(true, label, dur));
+                    crate::outln!("{}", ui::tool_card(true, label, dur));
                     st.start_spinner("berpikir");
                 }
                 _ => {
                     let dur = ts.borrow_mut().take().map(|t| t.elapsed());
-                    println!("{}", ui::tool_card(false, label, dur));
+                    crate::outln!("{}", ui::tool_card(false, label, dur));
                     st.start_spinner("berpikir");
                 }
             }
@@ -2987,13 +3003,13 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
     drop(cb);
     drop(turn);
     if json_mode {
-        println!(
+        crate::outln!(
             "{}",
             json!({"task_id": out.task_id, "session_id": session, "status": out.status,
             "text": out.text, "error_code": out.error_code, "trace_id": out.trace_id, "exit_code": out.exit_code})
         );
     } else if out.status == "paused" {
-        println!("\n{}", ui::amber(&out.text));
+        crate::outln!("\n{}", ui::amber(&out.text));
     } else if out.status != "completed" {
         ui::clear_line();
         eprintln!(
@@ -3015,7 +3031,7 @@ fn cmd_run(app: &mut App, args: &[String]) -> i32 {
 fn cmd_settings(app: &mut App, arg: Option<&str>) {
     let arg = arg.unwrap_or("").trim();
     if arg.is_empty() {
-        println!("{}", ui::green("Pengaturan"));
+        crate::outln!("{}", ui::green("Pengaturan"));
         list_row("•", "Nama kamu", app.cfg.user_label());
         list_row("•", "Mode gateway", app.cfg.gateway_mode_label());
         list_row(
@@ -3054,7 +3070,7 @@ fn cmd_settings(app: &mut App, arg: Option<&str>) {
         if !skipped.is_empty() {
             list_row("•", "Belum diatur", &skipped.join(", "));
         }
-        println!(
+        crate::outln!(
             "{}",
             ui::gray(
                 "Ubah: /settings gateway hemat|andal|campuran · nama <nama> · dashboard|heartbeat|learning|notifikasi on|off"
@@ -3123,9 +3139,9 @@ fn cmd_settings(app: &mut App, arg: Option<&str>) {
     match changed {
         Some(msg) => match config::save_config(&app.paths, &app.cfg) {
             Ok(()) => {
-                println!("{} {}", ui::green("✓"), msg);
+                crate::outln!("{} {}", ui::green("✓"), msg);
                 if !note.is_empty() {
-                    println!("  {}", ui::gray(&note));
+                    crate::outln!("  {}", ui::gray(&note));
                 }
             }
             Err(e) => {
@@ -3135,7 +3151,7 @@ fn cmd_settings(app: &mut App, arg: Option<&str>) {
             }
         },
         None => {
-            println!(
+            crate::outln!(
                 "Tidak dikenali: /settings {} — contoh: /settings gateway hemat",
                 arg
             );
@@ -3162,14 +3178,14 @@ fn cmd_permissions(app: &mut App, arg: Option<&str>) {
                         revoked += 1;
                     }
                 }
-                println!("{} {} izin selamanya dicabut.", ui::green("✓"), revoked);
+                crate::outln!("{} {} izin selamanya dicabut.", ui::green("✓"), revoked);
             }
-            Err(e) => println!("Tidak bisa mencabut: {}", e),
+            Err(e) => crate::outln!("Tidak bisa mencabut: {}", e),
         }
         return;
     }
     if !arg.is_empty() && arg != "list" && arg != "daftar" {
-        println!("Pakai: /permissions · /permissions revoke <nomor|prefix-hash|all>");
+        crate::outln!("Pakai: /permissions · /permissions revoke <nomor|prefix-hash|all>");
         return;
     }
     if list.is_empty() {
@@ -3197,7 +3213,7 @@ fn cmd_permissions(app: &mut App, arg: Option<&str>) {
         );
     }
     if !app.cfg.permissions.allow.is_empty() {
-        println!(
+        crate::outln!(
             "{}",
             ui::gray(&format!(
                 "Izin config permissions.allow (tidak diubah di sini): {}",
@@ -3211,7 +3227,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
     ensure_gateway(app);
     // first run opens setup
     if !app.paths.config().exists() && std::io::stdin().is_terminal() {
-        println!("{}", ui::green("NekoAgent setup"));
+        crate::outln!("{}", ui::green("NekoAgent setup"));
         let _ = setup::run_setup(&mut app.cfg, &mut app.secrets, &app.paths, &[]);
         app.cfg = config::load_config(&app.paths);
         app.secrets = Secrets::load(&app.paths);
@@ -3234,11 +3250,11 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         // TUI full-screen Header D: garis atas NEKO AGENT, area chat
         // scroll, prompt di atas statusline. Keluar: riwayat shell kembali.
     } else if narrow() {
-        println!("{} NekoAgent v{}", ui::green("◆"), VERSION);
+        crate::outln!("{} NekoAgent v{}", ui::green("◆"), VERSION);
         list_row("•", "Model", &model);
         list_row("•", "Gateway", app.cfg.gateway_mode_label());
     } else {
-        println!(
+        crate::outln!(
             "{}",
             ui::header(
                 VERSION,
@@ -3251,10 +3267,10 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         );
     }
     if !alt.active() {
-        println!("{}", ui::footer());
+        crate::outln!("{}", ui::footer());
     }
     if resumed.is_some() && store::session_node_count(&app.db, &session) > 0 {
-        println!(
+        crate::outln!(
             "{}",
             ui::gray("Melanjutkan sesi terakhir. /new untuk sesi baru.")
         );
@@ -3289,13 +3305,13 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
         // Hasil learning latar diberitahukan di chat (bukan hanya
         // notifikasi): antrean notice durable diambil sekali di sini.
         for notice in learning::drain_chat_notices(&app.db) {
-            println!("{}", ui::gray(&notice));
+            crate::outln!("{}", ui::gray(&notice));
         }
         let line = match editor.read_line(&ui::prompt()) {
             Some(l) => l,
             None => {
                 if !alt.active() {
-                    println!();
+                    crate::outln!();
                 }
                 return 0;
             }
@@ -3312,15 +3328,15 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 "new" => {
                     session = store::create_session(&app.db, None, "utama", "main");
                     store::cli_session_remember(&app.db, &session);
-                    println!("{}", ui::gray("Sesi baru."));
+                    crate::outln!("{}", ui::gray("Sesi baru."));
                 }
                 "over" => {
                     if parts.get(1).map(|a| a.trim().eq_ignore_ascii_case("off")).unwrap_or(false) {
                         over.set(false);
-                        println!("{}", ui::gray("/over mati: izin diminta lagi seperti biasa."));
+                        crate::outln!("{}", ui::gray("/over mati: izin diminta lagi seperti biasa."));
                     } else {
                         over.set(true);
-                        println!("{}", ui::amber("⚡ /over AKTIF: tanpa minta izin selama aktif (sesi saja, tidak permanen). Matikan: /over off"));
+                        crate::outln!("{}", ui::amber("⚡ /over AKTIF: tanpa minta izin selama aktif (sesi saja, tidak permanen). Matikan: /over off"));
                     }
                 }
                 "session" => {
@@ -3328,30 +3344,30 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                         None => {
                             for row in store::list_sessions(&app.db, 20) {
                                 let id = row["id"].as_str().unwrap_or("");
-                                println!("{} {} — {}",
+                                crate::outln!("{} {} — {}",
                                     if id == session { "●" } else { "○" },
                                     &id[..id.len().min(24)],
                                     row["title"].as_str().unwrap_or(""));
                             }
-                            println!("{}", ui::gray("Pindah: /session <awalan-id-unik> · Baru: /new"));
+                            crate::outln!("{}", ui::gray("Pindah: /session <awalan-id-unik> · Baru: /new"));
                         }
                         Some(prefix) => match store::resolve_session_prefix(&app.db, prefix) {
                             Ok(id) => {
                                 session = id;
                                 store::cli_session_remember(&app.db, &session);
-                                println!("{}", ui::gray(&format!("Pindah ke sesi {}.", &session[..session.len().min(24)])));
+                                crate::outln!("{}", ui::gray(&format!("Pindah ke sesi {}.", &session[..session.len().min(24)])));
                             }
-                            Err(e) => println!("Tidak bisa pindah sesi: {}", e),
+                            Err(e) => crate::outln!("Tidak bisa pindah sesi: {}", e),
                         },
                     }
                 }
-                "learn" => println!("{}", queue_learn_now(app, &session)),
+                "learn" => crate::outln!("{}", queue_learn_now(app, &session)),
                 "browser" => {
                     if parts.get(1).map(|a| a.trim().eq_ignore_ascii_case("resume")).unwrap_or(false) {
                         let r = browser::human_resume(&browser::owner_id("cli", 0, &session));
-                        println!("{}", r.output);
+                        crate::outln!("{}", r.output);
                     } else {
-                        println!("Pakai: /browser resume");
+                        crate::outln!("Pakai: /browser resume");
                     }
                 }
                 "permissions" => cmd_permissions(app, parts.get(1).copied()),
@@ -3368,16 +3384,16 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 "stop" => {
                     if agent::TASK_RUNNING.load(Ordering::SeqCst) {
                         agent::interrupt_all_running();
-                        println!("{}", ui::amber("Interupsi diminta."));
+                        crate::outln!("{}", ui::amber("Interupsi diminta."));
                     } else {
                         // Idle: jangan racuni turn berikutnya.
                         agent::INTERRUPT.store(false, Ordering::SeqCst);
-                        println!("{}", ui::gray("Tidak ada tugas yang jalan."));
+                        crate::outln!("{}", ui::gray("Tidak ada tugas yang jalan."));
                     }
                 }
                 "retry" => {
                     if last_goal.is_empty() {
-                        println!("Belum ada tugas untuk diulang.");
+                        crate::outln!("Belum ada tugas untuk diulang.");
                     } else {
                         run_chat_turn(app, &session, &last_goal.clone(), &over);
                     }
@@ -3406,7 +3422,7 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
                 "cron" => {
                     cmd_cron(app, &["list".into()]);
                 }
-                other => println!(
+                other => crate::outln!(
                     "Slash tidak dikenal: /{} — /new /session /over /learn /browser resume /status /model /stop /retry /logs /doctor /settings /skills /memory /cron /permissions /exit",
                     other
                 ),
@@ -3414,21 +3430,21 @@ fn cmd_chat(app: &mut App, _args: &[String]) -> i32 {
             continue;
         }
         if learning::learn_trigger(&input) && input.split_whitespace().count() <= 6 {
-            println!("{}", queue_learn_now(app, &session));
+            crate::outln!("{}", queue_learn_now(app, &session));
             continue;
         }
         let learn_after = learning::learn_trigger(&input);
         last_goal = input.clone();
-        println!("{}", ui::user_msg(app.cfg.user_label(), &input));
+        crate::outln!("{}", ui::user_msg(app.cfg.user_label(), &input));
         run_chat_turn(app, &session, &input, &over);
         if learn_after {
-            println!("{}", queue_learn_now(app, &session));
+            crate::outln!("{}", queue_learn_now(app, &session));
         }
     }
 }
 
 fn run_chat_turn(app: &mut App, session: &str, goal: &str, over: &agent::OverState) {
-    println!("{}", ui::neko_label());
+    crate::outln!("{}", ui::neko_label());
     agent::INTERRUPT.store(false, Ordering::SeqCst);
     reset_ctrl_c_count();
     let (mut cb, turn) = make_callbacks_over(&app.db, false, false, Some(over.clone()));
@@ -3457,10 +3473,10 @@ fn run_chat_turn(app: &mut App, session: &str, goal: &str, over: &agent::OverSta
     drop(cb);
     drop(turn);
     if out.status == "paused" {
-        println!("\n{}", ui::amber(&out.text));
+        crate::outln!("\n{}", ui::amber(&out.text));
     } else if out.status != "completed" {
         ui::clear_line();
-        println!(
+        crate::outln!(
             "\n{}",
             ui::error_box(
                 out.error_code.as_deref().unwrap_or("TASK_FAILED"),

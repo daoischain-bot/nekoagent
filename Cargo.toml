@@ -1,6 +1,6 @@
 [package]
 name = "nekoagent"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2021"
 description = "NekoAgent: original AI agent optimized for Termux/ARM, custom provider only"
 license = "MIT"

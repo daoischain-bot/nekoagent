@@ -3,6 +3,21 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.4.3] - 2026-12-19
+
+### Diperbaiki
+
+- TUI menggambar frame utuh dari transkrip di memori. Header dan
+  statusline tidak lagi tercetak berulang menumpuk di transkrip tiap
+  turn, garis NEKO AGENT tidak muncul di tengah jawaban, prompt dan
+  statusline tetap di bawah termasuk sesudah resize dan keyboard
+  berubah ukuran.
+
+### Ditambah
+
+- Ketik `/` di chat menampilkan list perintah di atas prompt.
+  Panah atas/bawah memilih, Tab atau Enter melengkapi pilihan.
+
 ## [1.4.2] - 2026-12-19
 
 ### Diperbaiki

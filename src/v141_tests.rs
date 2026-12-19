@@ -98,14 +98,20 @@ fn f3_sigwinch_resize() {
     crate::ui::note_resize();
     assert!(crate::ui::take_resize(), "flag SIGWINCH tidak tercatat");
     assert!(!crate::ui::take_resize(), "flag resize tidak dibersihkan");
-    // Frame resize alt-screen: scroll region + garis atas + statusline
-    // digambar ulang pada geometri baru.
-    let frame = crate::ui::resize_frame(30, "NEKO v1.4.1\nCampuran · utama", "❯ ");
-    assert!(
-        frame.contains("\x1b[2;26r"),
-        "scroll region baru: {:?}",
-        frame
+    // Frame alt-screen digambar utuh pada geometri baru, tanpa
+    // scroll region yang membuat frame lama masuk transkrip.
+    let frame = crate::ui::frame_lines(
+        30,
+        44,
+        &["halo".to_string()],
+        "NEKO v1.4.1\nCampuran · utama",
+        "❯ ",
+        &[],
+        0,
+        None,
+        &[],
     );
+    assert!(!frame.contains(";26r"), "scroll region lama: {:?}", frame);
     assert!(frame.contains("NEKO AGENT"), "{:?}", frame);
     assert!(frame.contains("Campuran"), "{:?}", frame);
     // read_line_from: EINTR (SIGWINCH) di tengah baris bukan EOF.
