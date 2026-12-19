@@ -3,6 +3,18 @@
 Semua perubahan penting NekoAgent dicatat di sini. Format mengikuti
 Keep a Changelog; versi mengikuti SemVer.
 
+## [1.4.4] - 2026-12-19
+
+### Diperbaiki
+
+- Prompt tidak lagi loncat ke blank hitam di bawah statusline sesudah
+  tugas selesai. Lebar emoji seperti ✅ dan ❌ sekarang dihitung dua
+  sel, baris tabel di-wrap di dalam layar, autowrap mati selama TUI,
+  frame tidak menulis kolom terakhir, sisa frame lama dibersihkan saat
+  ukuran terminal berubah, dan editor selalu menggambar ulang ketikan.
+- Mode gateway (Campuran dan kawan-kawannya) tidak lagi ditampilkan
+  di statusline.
+
 ## [1.4.3] - 2026-12-19
 
 ### Diperbaiki
