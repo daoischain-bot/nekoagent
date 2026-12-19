@@ -141,8 +141,10 @@ pub fn char_width(c: char) -> usize {
     if (0x300..=0x36f).contains(&u) || u == 0x200d || u == 0xfe0f {
         return 0;
     }
-    if u == 0x26a0 || u == 0x26a1 || u == 0x2b50 {
-        // ⚠ ⚡ ⭐ dirender terminal (Termux) selebar 2 sel emoji.
+    if (0x2600..=0x27bf).contains(&u) || u == 0x2b50 || u == 0x203c || u == 0x2049 {
+        // ⚠ ⚡ ✅ ❌ ⭐ dan kawan-kawannya dirender terminal (Termux)
+        // selebar 2 sel emoji. Dihitung 1 membuat baris tabel meluber,
+        // wrap, lalu scroll menggeser frame TUI (screenshot v1.4.3).
         return 2;
     }
     if (0x1100..=0x115f).contains(&u)
@@ -365,16 +367,9 @@ pub fn header_tokens(
     task: Option<&str>,
     tokens: Option<u64>,
 ) -> String {
-    let mode_id = match gateway_mode {
-        "reliable" => "Andal",
-        "battery_saver" => "Hemat",
-        _ => "Campuran",
-    };
+    let _ = gateway_mode; // mode gateway tidak ditampilkan (Jack)
     let w = term_width();
-    let mut parts = vec![
-        ellipsize(model, w.saturating_sub(24).clamp(4, w)),
-        mode_id.to_string(),
-    ];
+    let mut parts = vec![ellipsize(model, w.saturating_sub(24).clamp(4, w))];
     if let Some(b) = battery {
         parts.push(format!("{}%", b));
     }
@@ -920,7 +915,7 @@ impl MarkdownStream {
                 .join("\n");
         }
         if t.starts_with('|') {
-            return cyan(&ellipsize(line, self.width));
+            return cyan(&wrap_hard(line, self.width));
         }
         if t.starts_with('+') || t.starts_with('-') && t.len() > 1 && t.as_bytes()[1] == b' ' {
             return render_diff(line);
@@ -1393,7 +1388,10 @@ impl LineEditor {
                 }
                 Key::Escape | Key::Unknown | Key::Resize => {}
             }
-            if should_redraw(paste, paste_just_ended, stdin_ready(0)) {
+            // Di TUI redraw tidak boleh tertunda antrean input: ketikan
+            // yang tidak digambar ulang tampil sebagai echo di blank
+            // bawah statusline (screenshot v1.4.3).
+            if self.alt_screen || should_redraw(paste, paste_just_ended, stdin_ready(0)) {
                 redraw(&buf, cursor, &mut prev_rows);
             }
         };
@@ -1538,7 +1536,7 @@ pub fn restore_terminal() {
     unsafe {
         if libc::isatty(1) == 1 {
             // Matikan bracketed paste + baris baru bersih.
-            let msg = b"\x1b[?2004l\x1b[r\x1b[?1049l\r\n";
+            let msg = b"\x1b[?2004l\x1b[?7h\x1b[r\x1b[?1049l\r\n";
             libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len());
         }
     }
@@ -2122,7 +2120,7 @@ pub fn term_size() -> (usize, usize) {
 
 /// Statusline Header D (acuan design/header-D-statusline.png): dua baris
 /// di bawah prompt. Baris 1: NEKO vX.Y.Z pink + model cyan. Baris 2:
-/// mode · sesi · baterai · token · penanda /over amber bila aktif.
+/// sesi · baterai · token · penanda /over amber bila aktif.
 /// NO_COLOR/non-TTY: tanpa escape. Lebar sempit: dipotong per baris.
 #[allow(clippy::too_many_arguments)]
 pub fn statusline(
@@ -2136,11 +2134,7 @@ pub fn statusline(
     width: usize,
 ) -> String {
     let w = width.max(10);
-    let mode_id = match gateway_mode {
-        "reliable" => "Andal",
-        "battery_saver" => "Hemat",
-        _ => "Campuran",
-    };
+    let _ = gateway_mode; // mode gateway tidak ditampilkan (Jack)
     let model = sanitize_external(model);
     let left = format!("NEKO v{}", version);
     let line1_plain = if visible_len(&left) + 2 + visible_len(&model) <= w {
@@ -2162,7 +2156,7 @@ pub fn statusline(
     } else {
         line1_plain
     };
-    let mut parts = vec![mode_id.to_string(), sanitize_external(session)];
+    let mut parts = vec![sanitize_external(session)];
     if let Some(b) = battery {
         parts.push(format!("{}%", b));
     }
@@ -2442,7 +2436,11 @@ pub fn frame_lines(
     let mut out = String::from("\x1b[H");
     let mut row = 1usize;
     let put = |out: &mut String, row: usize, content: &str| {
-        out.push_str(&format!("\x1b[{};1H\x1b[K{}", row, clip_ansi(content, w)));
+        out.push_str(&format!(
+            "\x1b[{};1H\x1b[K{}",
+            row,
+            clip_ansi(content, w.saturating_sub(1).max(1))
+        ));
     };
     put(&mut out, row, &header);
     row += 1;
@@ -2469,6 +2467,15 @@ pub fn frame_lines(
 /// Gambar ulang frame. editor = (prompt, buffer, kursor, pilihan slash).
 pub fn redraw_tui(editor: Option<(&str, &[char], usize, usize)>) {
     let (w, rows) = term_size();
+    static LAST_SIZE: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+    if let Ok(mut last) = LAST_SIZE.lock() {
+        if *last != (0, 0) && *last != (w, rows) {
+            // Ukuran berubah (keyboard Termux): sisa frame lama di
+            // luar geometri baru harus dibersihkan, bukan ditinggal.
+            print!("\x1b[2J");
+        }
+        *last = (w, rows);
+    }
     let (transcript, status, spinner, overlay) = match TUI.lock() {
         Ok(t) => {
             if !t.active {
@@ -2539,11 +2546,13 @@ pub fn alt_screen_enter(rows: usize) -> String {
     let dashes = w.saturating_sub(visible_len(title) + 2);
     let top = format!("──{}{}", title, "─".repeat(dashes));
     let _ = (rows, top);
-    "\x1b[?1049h\x1b[2J\x1b[H".to_string()
+    // ?7l: autowrap mati selama TUI, baris selebar layar tidak bisa
+    // wrap+scroll menggeser frame. Dipulihkan saat keluar.
+    "\x1b[?1049h\x1b[?7l\x1b[2J\x1b[H".to_string()
 }
 pub fn alt_screen_exit() -> String {
     // reset scroll region, keluar alternate screen: riwayat shell kembali
-    "\x1b[r\x1b[?1049l".to_string()
+    "\x1b[?7h\x1b[r\x1b[?1049l".to_string()
 }
 pub struct AltScreen {
     active: bool,
@@ -2622,7 +2631,7 @@ mod tests {
     fn banner_dan_pill() {
         let h = header("1.1.0", "model-x", "mixed", Some(80), "utama", None);
         assert!(h.contains("model-x"));
-        assert!(h.contains("Campuran"));
+        assert!(!h.contains("Campuran"), "mode gateway tidak ditampilkan");
         assert!(h.contains("v1.1.0"));
         assert!(h.contains("NEKO"));
     }
@@ -2856,5 +2865,54 @@ mod tests {
         }
         let hard = wrap_hard("/data/data/com.termux/files/home/.nekoagent/skills/", 20);
         assert!(hard.lines().all(|l| visible_len(l) <= 20));
+    }
+
+    #[test]
+    fn emoji_lebar_dua_dan_tabel_tidak_meluber() {
+        // Screenshot v1.4.3: ✅/❌ dihitung 1 sel, baris tabel meluber,
+        // wrap+scroll menggeser frame, prompt loncat ke blank bawah.
+        assert_eq!(char_width('✅'), 2);
+        assert_eq!(char_width('❌'), 2);
+        let md = render_markdown("| `skill_list` | ✅ berfungsi → `[]` (skill kosong) |");
+        for line in md.lines() {
+            assert!(visible_len(line) <= term_width(), "tabel meluber: {line}");
+        }
+        let sl = statusline(
+            "1.4.4",
+            "model-x",
+            "mixed",
+            Some(60),
+            "ses_abc",
+            Some(1000),
+            false,
+            44,
+        );
+        assert!(!sl.contains("Campuran"), "mode tampil: {sl}");
+        assert!(
+            alt_screen_enter(30).contains("?7l"),
+            "autowrap harus mati di TUI"
+        );
+        assert!(
+            alt_screen_exit().contains("?7h"),
+            "autowrap dipulihkan saat keluar"
+        );
+        let frame = frame_lines(
+            30,
+            44,
+            &["x".repeat(200)],
+            &sl,
+            "neko › ",
+            &[],
+            0,
+            None,
+            &[],
+        );
+        for part in frame.split("\x1b[K").skip(1) {
+            let content: String = part.chars().take_while(|c| *c != '\x1b').collect();
+            assert!(
+                visible_len(&content) <= 43,
+                "frame menulis kolom terakhir: {content}"
+            );
+        }
     }
 }
