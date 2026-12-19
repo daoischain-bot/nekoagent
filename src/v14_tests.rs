@@ -35,7 +35,7 @@ fn r2_statusline_header_d_dan_alt_screen() {
     assert!(s.contains("NEKO"), "{}", s);
     assert!(s.contains("v1.4.0"), "{}", s);
     assert!(s.contains("glm-latest-free"), "{}", s);
-    assert!(s.contains("Campuran"), "{}", s);
+    assert!(!s.contains("Campuran"), "mode tidak ditampilkan: {}", s);
     assert!(s.contains("74%"), "{}", s);
     assert!(s.contains("/over"), "penanda /over wajib: {}", s);
     let off = crate::ui::statusline("1.4.0", "m", "mixed", None, "utama", None, false, 80);
